@@ -1,1 +1,5 @@
 models/clip-vit-base-patch32/model.safetensors filter=lfs diff=lfs merge=lfs -text
+
+# The audit binds UTC checks to this file's SHA-256; CRLF checkout (core.autocrlf) would break it.
+data/processed/*.csv text eol=lf
+*.sh text eol=lf

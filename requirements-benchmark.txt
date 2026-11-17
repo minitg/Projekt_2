@@ -1,0 +1,17 @@
+# Frozen-vs-fine-tuned benchmark: TiViT, Timestral, Tiny Time Mixers (see README "Modellvergleich").
+# Install a CUDA build of torch first (scripts/setup_gpu_env.sh does this), then:
+#   python -m pip install -r requirements-benchmark.txt
+#   python -m pip install --no-deps granite-tsfm==0.3.12   # TTM; its torch/scikit-learn pins are not needed
+numpy>=1.24
+pandas>=2.2
+pyarrow>=16
+scikit-learn>=1.5
+matplotlib>=3.8
+Pillow>=10
+transformers>=4.57.6,<6
+safetensors>=0.5
+huggingface_hub>=0.23
+einops>=0.7
+deprecated
+datasets
+timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff

@@ -1,0 +1,272 @@
+"""One-command benchmark: TiViT, Timestral and Tiny Time Mixers, frozen first, then fine-tuned.
+
+Examples (see README for the full runbook):
+    python run_benchmark.py --preset smoke --device cuda          # minutes, verifies everything end to end
+    python run_benchmark.py --preset standard --device cuda       # full data, frozen + 1 fine-tuning run per model
+    python run_benchmark.py --preset full --device cuda           # LR grid x 3 seeds
+    python run_benchmark.py --tag my_run --stages report          # rebuild tables and figures only
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+import numpy as np
+import torch
+
+from benchmark.common import environment_info, read_json, resolve_device, utc_now, write_json
+from benchmark.data import load_all_splits
+from benchmark.heads import Probe
+from benchmark.stages import run_finetune, run_frozen, run_hgb_baseline
+from benchmark_timing import clock
+from classification_data import file_sha256, load_classification_bundle
+
+ROOT = Path(__file__).resolve().parent
+MODELS = ("tivit", "timestral", "ttm", "hgb")
+STAGES = ("check", "data", "frozen", "finetune", "report")
+PRESETS = {
+    "smoke": {"max_cases": 120, "ft_epochs": 2, "lr_multipliers": [1.0], "seeds": [0], "latency_cases": 16},
+    "standard": {"max_cases": None, "ft_epochs": None, "lr_multipliers": [1.0], "seeds": [0], "latency_cases": 256},
+    "full": {"max_cases": None, "ft_epochs": None, "lr_multipliers": [0.3, 1.0, 3.0], "seeds": [0, 1, 2], "latency_cases": 256},
+}
+
+
+class Tee:
+    """Mirror console output into run.log so a dropped SSH session loses nothing."""
+
+    def __init__(self, stream, path: Path):
+        self.stream, self.file = stream, path.open("a", encoding="utf-8", buffering=1)
+
+    def write(self, text):
+        self.stream.write(text)
+        self.file.write(text)
+
+    def flush(self):
+        self.stream.flush()
+        self.file.flush()
+
+    def isatty(self):
+        return False
+
+    def __getattr__(self, name):  # libraries probe encoding, fileno, ...
+        return getattr(self.stream, name)
+
+
+def log(message: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--preset", choices=PRESETS, default="standard")
+    parser.add_argument("--models", nargs="+", choices=MODELS, default=["tivit", "timestral", "ttm", "hgb"])
+    parser.add_argument("--stages", nargs="+", choices=STAGES, default=list(STAGES))
+    parser.add_argument("--horizons", nargs="+", type=int, default=[3])
+    parser.add_argument("--tag", help="run name; reuse it to resume (finished runs are skipped)")
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda or cuda:N")
+    parser.add_argument("--precision", choices=["fp32", "bf16"], default="fp32",
+                        help="bf16 only affects TiViT; Timestral and TTM always run in fp32")
+    parser.add_argument("--no-tf32", action="store_true", help="exact fp32 matmuls (slower, same results within noise)")
+    parser.add_argument("--max-cases", type=int, help="technical subset per split (overrides preset)")
+    parser.add_argument("--ft-epochs", type=int, help="maximum fine-tuning epochs (overrides model default)")
+    parser.add_argument("--lr-multipliers", type=float, nargs="+", help="fine-tuning LR grid relative to each model's default")
+    parser.add_argument("--seeds", type=int, nargs="+", help="fine-tuning seeds")
+    parser.add_argument("--batch-size", type=int, help="override each model's default batch size")
+    parser.add_argument("--latency-cases", type=int, help="cases used for the latency benchmark")
+    parser.add_argument("--patience", type=int, default=3)
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data/processed/precipitation_classification_v1")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs/benchmark")
+    parser.add_argument("--cache-dir", type=Path, default=ROOT / ".cache/foundation_models")
+    parser.add_argument("--local-files-only", action="store_true", help="never contact the Hugging Face Hub")
+    parser.add_argument("--clip-dir", type=Path, default=ROOT / "models/clip-vit-base-patch32")
+    parser.add_argument("--tivit-layer", type=int, default=6)
+    parser.add_argument("--timestral-model", default="mistralai/Timestral-5M")
+    parser.add_argument("--timestral-revision")
+    parser.add_argument("--ttm-model", default="ibm-granite/granite-timeseries-ttm-r2")
+    parser.add_argument("--ttm-revision", help="default: 52-16-ft-r2.1 (<=16 forecast steps) or 90-30-ft-r2.1")
+    parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--no-checkpoints", action="store_true", help="do not save fine-tuned weights")
+    parser.add_argument("--force", action="store_true", help="recompute finished runs")
+    parser.add_argument("--fail-fast", action="store_true", help="stop at the first failing model")
+    args = parser.parse_args(argv)
+    preset = PRESETS[args.preset]
+    for key in ("max_cases", "ft_epochs", "lr_multipliers", "seeds", "latency_cases"):
+        if getattr(args, key) is None:
+            setattr(args, key, preset[key])
+    if args.threads < 1 or any(h < 3 or h % 3 for h in args.horizons):
+        parser.error("threads must be positive and horizons multiples of 3")
+    args.tag = args.tag or f"{args.preset}_{datetime.now().strftime('%Y%m%d_%H%M')}"
+    return args
+
+
+def ensure_dataset(data_dir: Path) -> None:
+    if (data_dir / "manifest.json").exists():
+        return
+    log("classification dataset missing; building it from the audited sources")
+    for script in ("build_precipitation_dataset.py", "build_precipitation_classification_dataset.py"):
+        subprocess.run([sys.executable, str(ROOT / script)], check=True, cwd=ROOT)
+
+
+def build_adapter(name: str, args, device: str, length: int):
+    from benchmark.adapters import TTMAdapter, TiViTAdapter, TimestralAdapter
+    if name == "tivit":
+        return TiViTAdapter(device, args.precision, model_dir=args.clip_dir, layer=args.tivit_layer)
+    if name == "timestral":
+        return TimestralAdapter.from_pretrained(device, args.timestral_model, args.timestral_revision, args.cache_dir,
+                                                args.local_files_only, args.precision)
+    if name == "ttm":
+        return TTMAdapter.from_pretrained(device, length, args.ttm_model, args.ttm_revision, args.cache_dir,
+                                          args.local_files_only, args.precision)
+    raise ValueError(name)
+
+
+def is_done(directory: Path) -> bool:
+    record = directory / "run.json"
+    return record.exists() and read_json(record).get("status") == "complete"
+
+
+def check_models(args, device: str, bundle) -> list[str]:
+    """Load every model, run one real forward pass and one backward pass; report timings and memory."""
+    failures = []
+    horizon = args.horizons[0]
+    splits = load_all_splits(bundle, horizon, max_cases=16)
+    log(f"check: {'cuda ' + torch.cuda.get_device_name(0) if device.startswith('cuda') else device}")
+    for name in [m for m in args.models if m != "hgb"]:
+        try:
+            begin = clock()
+            adapter = build_adapter(name, args, device, splits["train"].length)
+            load_seconds = clock() - begin
+            batch = adapter.make_batch(splits["train"], np.arange(8))
+            with torch.no_grad():
+                z = adapter.encode(batch)
+            if not torch.isfinite(z).all():
+                raise ValueError("non-finite features")
+            adapter.set_trainable(True)
+            adapter.train_mode(True)
+            adapter.encode(batch).float().pow(2).mean().backward()
+            grads = [p.grad for p in adapter.parameters() if p.grad is not None]
+            if not grads or not all(torch.isfinite(g).all() for g in grads):
+                raise ValueError("no finite gradients; fine-tuning would fail")
+            peak = torch.cuda.max_memory_allocated() / 1e9 if device.startswith("cuda") else float("nan")
+            counts = adapter.parameter_counts()
+            log(f"  OK  {name:10s} load {load_seconds:5.1f}s  features {tuple(z.shape)}  params {counts['total']/1e6:.1f}M  "
+                f"peak GPU {peak:.2f} GB  {adapter.metadata.get('revision') or adapter.metadata.get('model')}")
+            del adapter, batch, z
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+        except Exception as error:  # report every broken model at once instead of the first only
+            failures.append(name)
+            log(f"  FAIL {name}: {type(error).__name__}: {error}")
+            traceback.print_exc()
+    return failures
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    run_dir = args.out_dir / args.tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sys.stdout = Tee(sys.__stdout__, run_dir / "run.log")
+    sys.stderr = Tee(sys.__stderr__, run_dir / "run.log")
+    log(f"run '{args.tag}' -> {run_dir}")
+    torch.set_num_threads(args.threads)
+    if not args.no_tf32:
+        torch.set_float32_matmul_precision("high")
+    if "report" in args.stages and len(args.stages) == 1:
+        from benchmark.report import build_report
+        build_report(run_dir)
+        return 0
+    device = resolve_device(args.device)
+    environment = environment_info()
+    write_json(run_dir / "environment.json", environment)
+    write_json(run_dir / "config.json", {k: v for k, v in vars(args).items()} | {"resolved_device": device, "started_utc": utc_now()})
+    if "data" in args.stages or "check" in args.stages or "frozen" in args.stages:
+        ensure_dataset(args.data_dir)
+    bundle = load_classification_bundle(args.data_dir)
+    fingerprint = file_sha256(args.data_dir / "manifest.json")
+    failures: list[str] = []
+    if "check" in args.stages:
+        failures += check_models(args, device, bundle)
+        if failures and not (set(args.stages) == {"check"}):
+            log(f"check failed for {failures}; fix these or drop them with --models")
+            return 1
+    if not {"frozen", "finetune"} & set(args.stages):
+        return 1 if failures else 0
+    registry = run_dir / "runs.jsonl"
+    for horizon in args.horizons:
+        log(f"horizon {horizon} h: building arrays (max_cases={args.max_cases})")
+        splits = load_all_splits(bundle, horizon, args.max_cases)
+        log("  cases: " + ", ".join(f"{k} {len(v)} {v.class_counts()}" for k, v in splits.items()))
+        for name in args.models:
+            base = run_dir / f"h{horizon:02d}" / name
+            common = {"tag": args.tag, "preset": args.preset, "max_cases": args.max_cases,
+                      "dataset_manifest_sha256": fingerprint, "subset_run": args.max_cases is not None}
+            try:
+                if name == "hgb":
+                    if "frozen" in args.stages and (args.force or not is_done(base / "supervised")):
+                        log(f"[{name}] h={horizon}: tabular reference")
+                        run_hgb_baseline(splits, base / "supervised", common=common, registry=registry)
+                    continue
+                begin = clock()
+                adapter = build_adapter(name, args, device, splits["train"].length)
+                common["load_seconds"] = clock() - begin
+                batch_size = args.batch_size or adapter.default_batch_size
+                common["batch_size"] = batch_size
+                frozen_dir = base / "frozen"
+                if "frozen" in args.stages and (args.force or not is_done(frozen_dir)):
+                    log(f"[{name}] h={horizon}: frozen stage (batch {batch_size}, {adapter.precision})")
+                    result = run_frozen(adapter, splits, frozen_dir, batch_size=batch_size, common=common,
+                                        registry=registry, latency_cases=args.latency_cases)
+                    log(f"[{name}] frozen done: eval Brier "
+                        f"{result['record']['metrics']['evaluation']['brier_multiclass']:.5f}, macro-F1 "
+                        f"{result['record']['metrics']['evaluation']['macro_f1']:.3f}")
+                if "finetune" in args.stages:
+                    if not (frozen_dir / "probe.npz").exists():
+                        raise FileNotFoundError(f"{frozen_dir}/probe.npz missing; run the frozen stage first")
+                    probe = Probe.load(frozen_dir / "probe.npz")
+                    defaults = adapter.default_ft
+                    epochs = args.ft_epochs or defaults["epochs"]
+                    for multiplier in args.lr_multipliers:
+                        lr = defaults["lr_backbone"] * multiplier
+                        for seed in args.seeds:
+                            directory = base / "finetuned" / f"lr{lr:.0e}_seed{seed}"
+                            if not args.force and is_done(directory):
+                                log(f"[{name}] {directory.name} already complete; skipped")
+                                continue
+                            log(f"[{name}] h={horizon}: fine-tuning lr={lr:g} seed={seed} (max {epochs} epochs)")
+                            result = run_finetune(
+                                adapter, splits, probe, directory, batch_size=batch_size, epochs=epochs, lr_backbone=lr,
+                                head_ratio=defaults["head_ratio"], seed=seed, common=common, patience=args.patience,
+                                registry=registry, latency_cases=args.latency_cases, save_checkpoint=not args.no_checkpoints)
+                            metrics = result["record"]["metrics"]["evaluation"]
+                            log(f"[{name}] finetuned: eval Brier {metrics['brier_multiclass']:.5f}, macro-F1 "
+                                f"{metrics['macro_f1']:.3f}, {result['record']['training']['fine_tuning_seconds']:.0f}s training")
+                del adapter
+                if device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+            except Exception as error:
+                failures.append(f"{name}@h{horizon}")
+                log(f"[{name}] FAILED: {type(error).__name__}: {error}")
+                traceback.print_exc()
+                with (run_dir / "errors.log").open("a", encoding="utf-8") as stream:
+                    stream.write(f"{utc_now()} {name} h={horizon}\n{traceback.format_exc()}\n")
+                if args.fail_fast:
+                    return 1
+    if "report" in args.stages:
+        from benchmark.report import build_report
+        build_report(run_dir)
+    if failures:
+        log(f"finished with failures: {failures}; completed runs are kept and can be resumed with --tag {args.tag}")
+        return 1
+    log("all requested stages finished")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

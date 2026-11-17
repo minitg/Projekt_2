@@ -252,3 +252,95 @@ checks and must not be mixed with full benchmark scores.
 The bundled [CLIP checkpoint](models/clip-vit-base-patch32/README.md) includes
 configs, converted Safetensors weights via Git LFS, provenance and a security review.
 Run `git lfs pull` after cloning to fetch the weights.
+
+## Modellvergleich: TiViT, Timestral, Tiny Time Mixers (GPU-Pipeline)
+
+`run_benchmark.py` vergleicht die drei Modelle auf **identischen Fällen** (gleiche Splits, gleiche
+Teilmengen) in zwei Stufen und misst dabei Güte, Inferenzzeit und Trainingszeit. Als Referenz laufen
+ein tabellarisches Modell (`hgb`, Gradient Boosting auf den 48 h x 20 Features) und die Klimatologie mit.
+
+| Stufe | Backbone | Was wird trainiert |
+|---|---|---|
+| `frozen` (ohne Fine-Tuning) | eingefroren | nur eine lineare Klassifikationsschicht (Logistic Regression, Regularisierung C per Validation-Brier gewählt) |
+| `finetuned` | **entfroren** | Backbone + Schicht gemeinsam mit Cross-Entropy, gestartet von der `frozen`-Schicht (LP-FT), Early Stopping auf Validation-Brier |
+
+Merkmale pro Fall: TiViT = 20 CLIP-Kanalembeddings (L2-normalisiert), Timestral = 9 Quantile x 3 Zielstunden
+(mit Kovariaten), TTM = Punktprognose der 3 Zielstunden für 6 Kanäle (R1, TT_TU, RF_TU, SD_SO, F, P0).
+TTM nutzt den kurzen Checkpoint `52-16-ft-r2.1` (bei Horizont 24 h `90-30-ft-r2.1`); die 48 h Historie wird
+vom Modell links aufgefüllt und maskiert. Die Evaluation (2024) steuert nie eine Auswahl, sie wird einmal
+nach dem Training berichtet.
+
+### Einrichtung auf dem GPU-Rechner (per SSH)
+
+```bash
+git clone <repo-url> && cd Projekt_2
+bash scripts/setup_gpu_env.sh          # venv, CUDA-torch, Pakete, git lfs pull
+source .venv/bin/activate
+```
+
+Die CUDA-Version des torch-Wheels passt man über `TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126`
+an (`nvidia-smi` zeigt die vom Treiber unterstützte Version). Unter Windows dieselben Schritte manuell:
+`py -m venv .venv`, `.venv\Scripts\activate`, torch mit CUDA installieren, dann
+`pip install -r requirements-benchmark.txt` und `pip install --no-deps granite-tsfm==0.3.12`.
+Timestral und TTM laden ihre Gewichte beim ersten Lauf von Hugging Face (`.cache/foundation_models`).
+Ist der Hub nicht erreichbar: Dateien auf einem anderen Rechner laden, in diesen Cache kopieren und
+mit `--local-files-only` starten.
+
+### Aufruf
+
+```bash
+# 1) Alles laden und einmal vorwärts/rückwärts rechnen (Minuten): findet kaputte Modelle sofort
+python run_benchmark.py --stages check --device cuda
+
+# 2) Kompletter Probelauf auf kleiner Teilmenge, prüft die ganze Kette inkl. Report
+python run_benchmark.py --preset smoke --device cuda --tag probe
+
+# 3) Eigentlicher Lauf: volle Daten, frozen + 1 Fine-Tuning je Modell (Horizont 3 h)
+nohup python run_benchmark.py --preset standard --device cuda --tag main > main.out 2>&1 &
+
+# 4) Für die Arbeit: LR-Raster (0.3x, 1x, 3x) und 3 Seeds, mehrere Horizonte
+python run_benchmark.py --preset full --device cuda --horizons 3 6 12 --tag final
+```
+
+Läufe sind fortsetzbar: gleiches `--tag` erneut starten, fertige Teilläufe werden übersprungen
+(`--force` rechnet neu). Nützliche Optionen: `--models tivit ttm`, `--stages frozen finetune report`,
+`--ft-epochs`, `--lr-multipliers`, `--seeds`, `--batch-size`, `--precision bf16` (nur TiViT),
+`--max-cases N` (technische Teilmenge, nie mit Vollläufen mischen). Alles wird zusätzlich in `run.log` mitgeschrieben,
+ein abgebrochener SSH-Zugang verliert also nichts (`tmux`/`nohup` verwenden).
+Nach dem Lauf `report` neu erzeugen: `python run_benchmark.py --tag main --stages report`.
+
+### Ergebnisse (`outputs/benchmark/<tag>/`)
+
+```text
+environment.json, config.json, run.log, runs.jsonl   # Hardware/Versionen/Commit, Argumente, Log, Register aller Läufe
+h03/<modell>/frozen/                  scores.csv, predictions.parquet, probe.npz, run.json
+h03/<modell>/finetuned/lr*_seed*/     dazu history.csv (je Epoche), checkpoint.safetensors
+h03/hgb/supervised/                   Referenzmodell
+report/summary.md                     Tabellen für Güte, Laufzeit, paarweise Brier-Unterschiede
+report/summary_evaluation.csv, results_long.csv, finetune_runs.csv, paired_comparisons.csv
+report/*.png                          Güte mit Konfidenzintervall, Güte vs. Latenz, Trainingskosten,
+                                      Lernkurven, Konfusionsmatrizen, Reliability
+```
+
+Ergebnisse auf den eigenen Rechner holen: `rsync -avz user@gpu:Projekt_2/outputs/benchmark/main/report/ ./report/`.
+
+### Was gemessen wird
+
+- **Güte (alle auf den gleichen Fällen):** multiklassen-Brier (Hauptmetrik), Brier-Skill gegen Klimatologie, RPS
+  (berücksichtigt die Ordnung 0 < 1 < 2), Log-Loss, Macro-F1, Balanced Accuracy, Wet/Dry-AUC, AP der Klasse 2,
+  Kalibrierungsfehler. Konfidenzintervalle per Block-Bootstrap über UTC-Tage; Modellpaare per gepaartem Bootstrap
+  (`paired_comparisons.csv`, `significant_95`). Klasse 2 hat in der Evaluation nur wenige Fälle: Unterschiede
+  beim Macro-F1 und Recall der Klasse 2 vorsichtig lesen.
+- **Inferenzzeit:** `latency` in `run.json` und `report/summary.md`: Latenz pro Einzelfall (p50/p95, Batch 1) und
+  Durchsatz im Batch. Gemessen wird `Array -> GPU -> Vorverarbeitung -> Modell -> Schicht -> Softmax -> CPU` mit
+  CUDA-Synchronisation und ohne Warm-up; Rohdatenaufbereitung und Modellladen sind getrennt (`load_seconds`).
+- **Trainingszeit je Durchlauf:** `fine_tuning_seconds`, `seconds_per_epoch`, `time_to_best_epoch_seconds`,
+  Epochenzeiten in `history.csv`, Spitzen-GPU-Speicher, Parameterzahlen. Auch die `frozen`-Stufe protokolliert
+  Feature-Zeit je Split und die Zeit der Klassifikationsschicht.
+- Die Fine-Tuning-Läufe mit der besten mittleren Validation-Brier (über Seeds) stehen als Kopfzeile im Report;
+  alle Läufe bleiben in `finetune_runs.csv`.
+
+Gewichte feinabgestimmter Läufe lassen sich für den späteren XAI-Schritt mit
+`benchmark.stages.load_finetuned(adapter, run_dir, probe)` wiederherstellen.
+`compare_models.py` und `tivit_classifier.py` gehören zur früheren Einzelmodell-Auswertung; die neue Pipeline
+ersetzt sie für den Vergleich. Tests: `python -m unittest discover -s tests -v` (laufen ohne Gewichte und ohne GPU).
