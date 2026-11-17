@@ -269,8 +269,10 @@ class TTMAdapter(Adapter):
         path = snapshot(model_id, revision, cache_dir, local_files_only)
         if not (path / "model.safetensors").exists():
             raise FileNotFoundError(f"TTM branch {revision} has no model.safetensors; pickled checkpoints are not loaded")
-        model = TinyTimeMixerForPrediction.from_pretrained(str(path), num_input_channels=len(TTM_CHANNELS),
-                                                           local_files_only=True, use_safetensors=True)
+        # A checkpoint config may restrict the forecast channels; this adapter needs all of them.
+        model = TinyTimeMixerForPrediction.from_pretrained(
+            str(path), num_input_channels=len(TTM_CHANNELS), prediction_channel_indices=None,
+            exogenous_channel_indices=None, local_files_only=True, use_safetensors=True)
         return cls(model, device, precision, {"model_id": model_id, "revision": revision, "snapshot": path.name})
 
     def modules(self):
@@ -291,5 +293,7 @@ class TTMAdapter(Adapter):
         forecast = self.model(**arguments).prediction_outputs  # (B, P, channels), original units
         if forecast.shape[1] < batch["length"]:
             raise ValueError(f"TTM forecasts {forecast.shape[1]} steps, {batch['length']} required")
+        if forecast.shape[2] != channels.shape[2]:
+            raise ValueError(f"TTM returned {forecast.shape[2]} channels, {channels.shape[2]} expected")
         selected = forecast[:, batch["target_idx"], :]
         return selected.reshape(len(selected), -1).float()

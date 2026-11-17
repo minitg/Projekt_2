@@ -183,6 +183,13 @@ def main(argv=None) -> int:
         build_report(run_dir)
         return 0
     device = resolve_device(args.device)
+    config_path = run_dir / "config.json"
+    if config_path.exists() and not args.force:
+        previous = read_json(config_path)
+        if previous.get("max_cases") != args.max_cases:
+            log(f"tag '{args.tag}' was started with max_cases={previous.get('max_cases')}, now {args.max_cases}; "
+                "subset and full results must not be mixed. Use a new --tag or --force.")
+            return 2
     environment = environment_info()
     write_json(run_dir / "environment.json", environment)
     write_json(run_dir / "config.json", {k: v for k, v in vars(args).items()} | {"resolved_device": device, "started_utc": utc_now()})
