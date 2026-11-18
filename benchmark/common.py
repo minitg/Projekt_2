@@ -211,23 +211,39 @@ def macro_f1_from_confusion(matrix: np.ndarray) -> float:
     return float(f1.mean())
 
 
-def block_bootstrap_ci(y, p, blocks, *, n_boot: int = 1000, seed: int = 0, level: float = 0.95) -> dict:
-    """Percentile CIs, resampling whole UTC days because neighbouring cases are dependent."""
-    y = np.asarray(y, dtype=int)
-    p = np.asarray(p, dtype=float)
+def _block_weights(blocks, n_boot: int, seed: int):
     _, block_index = np.unique(np.asarray(blocks), return_inverse=True)
-    n_blocks = block_index.max() + 1
-    terms = per_case_scores(y, p)
-    counts = np.bincount(block_index, minlength=n_blocks).astype(float)
-    sums = {k: np.bincount(block_index, weights=v, minlength=n_blocks) for k, v in terms.items()}
-    confusion = np.zeros((n_blocks, 3, 3))
-    np.add.at(confusion, (block_index, y, p.argmax(axis=1)), 1)
+    n_blocks = int(block_index.max()) + 1
     rng = np.random.default_rng(seed)
     draws = rng.integers(0, n_blocks, size=(n_boot, n_blocks))
     weights = np.stack([np.bincount(row, minlength=n_blocks) for row in draws]).astype(float)
+    return block_index, n_blocks, weights
+
+
+def seed_mean_terms(y, probabilities) -> dict[str, np.ndarray]:
+    """Per-case terms averaged over seeds; `probabilities` is (cases, 3) or (seeds, cases, 3)."""
+    p = np.asarray(probabilities, dtype=float)
+    p = p[None] if p.ndim == 2 else p
+    terms = [per_case_scores(y, seed_p) for seed_p in p]
+    return {k: np.mean([t[k] for t in terms], axis=0) for k in terms[0]}
+
+
+def block_bootstrap_ci(y, probabilities, blocks, *, n_boot: int = 1000, seed: int = 0, level: float = 0.95) -> dict:
+    """Percentile CIs of the seed-averaged metric, resampling whole UTC days (neighbouring cases are dependent)."""
+    y = np.asarray(y, dtype=int)
+    p = np.asarray(probabilities, dtype=float)
+    p = p[None] if p.ndim == 2 else p
+    block_index, n_blocks, weights = _block_weights(blocks, n_boot, seed)
+    counts = np.bincount(block_index, minlength=n_blocks).astype(float)
     total = weights @ counts
-    samples = {k: (weights @ v) / total for k, v in sums.items()}
-    samples["macro_f1"] = np.array([macro_f1_from_confusion(np.tensordot(w, confusion, axes=1)) for w in weights])
+    samples = {k: (weights @ np.bincount(block_index, weights=v, minlength=n_blocks)) / total
+               for k, v in seed_mean_terms(y, p).items()}
+    f1 = np.zeros(n_boot)
+    for seed_p in p:
+        confusion = np.zeros((n_blocks, 3, 3))
+        np.add.at(confusion, (block_index, y, seed_p.argmax(axis=1)), 1)
+        f1 += np.array([macro_f1_from_confusion(np.tensordot(w, confusion, axes=1)) for w in weights])
+    samples["macro_f1"] = f1 / len(p)
     lo, hi = (1 - level) / 2 * 100, (1 + level) / 2 * 100
     return {k: [float(np.percentile(v, lo)), float(np.percentile(v, hi))] for k, v in samples.items()}
 
@@ -235,15 +251,10 @@ def block_bootstrap_ci(y, p, blocks, *, n_boot: int = 1000, seed: int = 0, level
 def paired_difference_ci(terms_a, terms_b, blocks, *, n_boot: int = 2000, seed: int = 0, level: float = 0.95) -> dict:
     """Mean per-case difference a-b (negative = a better for losses) with a day-block bootstrap CI."""
     difference = np.asarray(terms_a, dtype=float) - np.asarray(terms_b, dtype=float)
-    _, block_index = np.unique(np.asarray(blocks), return_inverse=True)
-    n_blocks = block_index.max() + 1
+    block_index, n_blocks, weights = _block_weights(blocks, n_boot, seed)
     counts = np.bincount(block_index, minlength=n_blocks).astype(float)
     sums = np.bincount(block_index, weights=difference, minlength=n_blocks)
-    rng = np.random.default_rng(seed)
-    draws = rng.integers(0, n_blocks, size=(n_boot, n_blocks))
-    weights = np.stack([np.bincount(row, minlength=n_blocks) for row in draws]).astype(float)
     samples = (weights @ sums) / (weights @ counts)
     lo, hi = (1 - level) / 2 * 100, (1 + level) / 2 * 100
     return {"mean": float(difference.mean()), "ci_low": float(np.percentile(samples, lo)),
-            "ci_high": float(np.percentile(samples, hi)),
-            "p_a_not_better": float((samples >= 0).mean())}
+            "ci_high": float(np.percentile(samples, hi)), "p_a_not_better": float((samples >= 0).mean())}

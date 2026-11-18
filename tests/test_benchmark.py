@@ -12,12 +12,12 @@ from benchmark.adapters import TiViTAdapter, TimestralAdapter, TTMAdapter, ttm_b
 from benchmark.common import block_bootstrap_ci, class_metrics, paired_difference_ci, per_case_scores
 from benchmark.data import SplitData, TTM_CHANNELS
 from benchmark.heads import FeatureHead, fit_probe
-from benchmark.stages import load_finetuned, measure_latency, predict_probabilities, run_finetune, run_frozen
+from benchmark.stages import load_finetuned, measure_latency, predict_probabilities, run_finetune, run_frozen, run_hgb_baseline
 
 LENGTH = 4
 
 
-def synthetic_split(name: str, n: int, seed: int) -> SplitData:
+def synthetic_split(name: str, n: int, seed: int, horizon: int = 3) -> SplitData:
     rng = np.random.default_rng(seed)
     y = np.resize([0, 0, 0, 1, 1, 2], n)
     rng.shuffle(y)
@@ -26,9 +26,9 @@ def synthetic_split(name: str, n: int, seed: int) -> SplitData:
     rain[rng.random(rain.shape) < 0.05] = np.nan
     channels = np.concatenate([rain[:, :, None], rng.normal(size=(n, 48, len(TTM_CHANNELS) - 1)).astype(np.float32)], axis=2)
     cases = pd.DataFrame({"case_id": [f"{name}_{i}" for i in range(n)],
-                          "issue_time": pd.date_range("2022-01-01", periods=n, freq="3h", tz="UTC")})
+                          "issue_time": pd.date_range("2024-01-01", periods=n, freq="97h", tz="UTC")})
     return SplitData(
-        split=name, horizon=3, cases=cases, y=y, x=rng.normal(size=(n, 48, 20)).astype(np.float32),
+        split=name, horizon=horizon, cases=cases, y=y, x=rng.normal(size=(n, 48, 20)).astype(np.float32),
         target=rain, past=rng.normal(size=(n, 15, 48)).astype(np.float32), past_names=[f"p{i}" for i in range(15)],
         known=rng.normal(size=(n, 4, 48 + LENGTH)).astype(np.float32), channels=channels, length=LENGTH,
         target_idx=np.arange(LENGTH - 3, LENGTH), days=cases.issue_time.dt.strftime("%Y-%m-%d").to_numpy(),
@@ -92,6 +92,19 @@ class MetricTests(unittest.TestCase):
                                     per_case_scores(y, bad)["brier_multiclass"], days, n_boot=200)
         self.assertLess(diff["mean"], 0)
         self.assertLess(diff["ci_high"], 0)
+
+
+    def test_multi_seed_bootstrap_brackets_the_seed_mean(self):
+        rng = np.random.default_rng(3)
+        y = rng.integers(0, 3, 240)
+        seeds = np.stack([np.eye(3)[y] * .6 + .13 + rng.normal(0, .02, (240, 3)) for _ in range(3)])
+        seeds = seeds / seeds.sum(axis=2, keepdims=True)
+        days = np.repeat(np.arange(24), 10)
+        ci = block_bootstrap_ci(y, seeds, days, n_boot=200)
+        mean = np.mean([per_case_scores(y, p)["brier_multiclass"].mean() for p in seeds])
+        self.assertLessEqual(ci["brier_multiclass"][0], mean)
+        self.assertGreaterEqual(ci["brier_multiclass"][1], mean)
+        self.assertLessEqual(ci["macro_f1"][0], ci["macro_f1"][1])
 
 
 class ProbeTests(unittest.TestCase):
@@ -253,6 +266,66 @@ class StageTests(unittest.TestCase):
         self.assertEqual(result["n_cases"], 12)
         self.assertGreater(result["batch_1"]["p50_ms"], 0)
         self.assertGreater(result["batch_6"]["cases_per_second"], 0)
+
+
+def build_synthetic_run(root: Path, horizons=(3, 6)) -> None:
+    """Tiny TTM x frozen + 2 fine-tuning seeds + tabular reference in the real run layout."""
+    for horizon in horizons:
+        splits = {n: synthetic_split(n, size, i, horizon) for i, (n, size) in enumerate(
+            [("train", 60), ("validation", 45), ("evaluation", 60)])}
+        for name, adapter in (("ttm", TTMAdapter(tiny_ttm(), "cpu")),):
+            base = root / f"h{horizon:02d}" / name
+            common = {"tag": "synthetic", "load_seconds": 0.5, "batch_size": 32}
+            frozen = run_frozen(adapter, splits, base / "frozen", batch_size=32, common=common, latency_cases=8, c_grid=(.1, 1.0))
+            for seed in (0, 1):
+                run_finetune(adapter, splits, frozen["probe"], base / "finetuned" / f"lr1e-04_seed{seed}", batch_size=32,
+                             epochs=2, lr_backbone=1e-4, head_ratio=10.0, seed=seed, common=common, latency_cases=8,
+                             save_checkpoint=False)
+        run_hgb_baseline(splits, root / f"h{horizon:02d}" / "hgb" / "supervised", common={"tag": "synthetic"})
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_analysis_writes_tables_latex_findings_and_all_figures(self):
+        import contextlib
+        import io
+        from benchmark.report import build_report
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build_synthetic_run(root)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                build_report(root, n_boot=60)
+            self.assertNotIn("übersprungen", output.getvalue())
+            figures = {p.name for p in (root / "analysis" / "abbildungen").glob("*.png")}
+            for horizon in ("h03", "h06"):
+                for stem in ("01_uebersicht", "02_roc_pr", "03_kalibrierung", "04_konfusion", "05_klassen", "06_jahresgang",
+                             "07_finetuning_gewinn", "08_guete_vs_zeit", "09_lernkurven", "10_zeitaufwand"):
+                    self.assertIn(f"{stem}_{horizon}.png", figures)
+            self.assertIn("11_horizonte.png", figures)
+            tables = root / "analysis" / "tabellen"
+            for name in ("ergebnisse_h03.csv", "ergebnisse_h03.md", "ergebnisse_h03.tex", "laufzeit_h03.tex", "klassen_h03.csv",
+                         "rangfolge_h03.csv", "jahresgang_h03.csv", "finetuning_gewinn.csv"):
+                self.assertTrue((tables / name).exists(), name)
+            latex = (tables / "ergebnisse_h03.tex").read_text(encoding="utf-8")
+            self.assertIn(r"\toprule", latex)
+            self.assertIn(r"\textbf{", latex)
+            findings = (root / "analysis" / "befunde.md").read_text(encoding="utf-8")
+            self.assertIn("Fine-Tuning", findings)
+            self.assertIn("Beste Wahrscheinlichkeitsgüte", findings)
+            summary = pd.read_csv(root / "report" / "summary_evaluation.csv")
+            self.assertIn("climatology", set(summary.model))
+            self.assertTrue(summary.query("stage == 'finetuned'").n_runs.eq(2).all())
+            pairs = pd.read_csv(root / "report" / "paired_comparisons.csv")
+            self.assertTrue(pairs.a.str.contains("climatology").any() or pairs.b.str.contains("climatology").any())
+
+    def test_latex_marks_the_best_value_and_escapes_text(self):
+        from benchmark.analysis import to_latex
+        frame = pd.DataFrame({"Modell": ["a_b", "c"], "Stufe": ["x", "y"], "Brier": [0.2, 0.1], "F1": [0.3, 0.4]})
+        text = to_latex(frame, "Test 50%", "tab:x", {"Brier": True, "F1": False})
+        self.assertIn(r"a\_b", text)
+        self.assertIn(r"\textbf{0.100}", text)
+        self.assertIn(r"\textbf{0.400}", text)
+        self.assertNotIn(r"\textbf{0.200}", text)
 
 
 if __name__ == "__main__":

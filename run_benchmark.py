@@ -95,6 +95,7 @@ def parse_args(argv=None):
     parser.add_argument("--force", action="store_true", help="recompute finished runs")
     parser.add_argument("--fail-fast", action="store_true", help="stop at the first failing model")
     args = parser.parse_args(argv)
+    args.latency_cases_explicit = args.latency_cases is not None
     preset = PRESETS[args.preset]
     for key in ("max_cases", "ft_epochs", "lr_multipliers", "seeds", "latency_cases"):
         if getattr(args, key) is None:
@@ -183,6 +184,8 @@ def main(argv=None) -> int:
         build_report(run_dir)
         return 0
     device = resolve_device(args.device)
+    if device == "cpu" and not args.latency_cases_explicit:
+        args.latency_cases = min(args.latency_cases, 24)  # 256 single-case calls would take hours for TiViT on a CPU
     config_path = run_dir / "config.json"
     if config_path.exists() and not args.force:
         previous = read_json(config_path)

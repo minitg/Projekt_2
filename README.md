@@ -318,8 +318,18 @@ h03/<modell>/finetuned/lr*_seed*/     dazu history.csv (je Epoche), checkpoint.s
 h03/hgb/supervised/                   Referenzmodell
 report/summary.md                     Tabellen für Güte, Laufzeit, paarweise Brier-Unterschiede
 report/summary_evaluation.csv, results_long.csv, finetune_runs.csv, paired_comparisons.csv
-report/*.png                          Güte mit Konfidenzintervall, Güte vs. Latenz, Trainingskosten,
-                                      Lernkurven, Konfusionsmatrizen, Reliability
+analysis/befunde.md                   automatisch geschriebene Kernaussagen (mit Signifikanzangaben)
+analysis/tabellen/*.{csv,md,tex}      Ergebnisse, Laufzeit, Klassen, Rangfolge, Jahresgang, Fine-Tuning-Gewinn (LaTeX mit fettem Bestwert)
+analysis/abbildungen/*.png            01 Übersicht mit Intervallen, 02 ROC/PR, 03 Kalibrierung, 04 Konfusion, 05 Klassen,
+                                      06 Jahresgang, 07 Fine-Tuning-Gewinn, 08 Güte vs. Zeit (Pareto), 09 Lernkurven,
+                                      10 Zeitaufwand, 11 Horizonte
+```
+
+Auswertung und Abbildungen lassen sich jederzeit neu erzeugen, auch auf dem eigenen Rechner nach dem Kopieren des Ordners:
+
+```bash
+python analyze_results.py --tag main                              # outputs/benchmark/main/analysis/
+python analyze_results.py --run-dir outputs/benchmark/final --formats png pdf --dpi 220 --n-boot 5000
 ```
 
 Ergebnisse auf den eigenen Rechner holen: `rsync -avz user@gpu:Projekt_2/outputs/benchmark/main/report/ ./report/`.
