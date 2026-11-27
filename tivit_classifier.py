@@ -2,6 +2,7 @@
 
 Method/reference: https://github.com/ExplainableML/TiViT (MIT).
 This compact HF CLIP variant is not a reproduction of the ViT-H benchmark.
+`time_images` is shared with benchmark/adapters.py; `run` is the legacy single-model path of the TiViT notebook.
 """
 from pathlib import Path
 import json

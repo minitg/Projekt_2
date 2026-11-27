@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# One command on the cluster / GPU machine: environment (first time only), model check, benchmark, report, results zip.
+#   TAG=final PRESET=full bash scripts/cluster_run.sh
+#   TAG=probe PRESET=smoke bash scripts/cluster_run.sh
+# Further arguments go to run_benchmark.py, e.g.:  bash scripts/cluster_run.sh --models tivit ttm --horizons 3
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+TAG="${TAG:-$(date +%Y%m%d_%H%M)}"
+PRESET="${PRESET:-full}"
+DEVICE="${DEVICE:-cuda}"
+
+if [ ! -x .venv/bin/python ]; then
+  bash scripts/setup_gpu_env.sh
+fi
+git lfs pull
+
+.venv/bin/python run_benchmark.py --preset "$PRESET" --device "$DEVICE" --tag "$TAG" "$@"
+echo "Ergebnisse (ohne Gewichte): outputs/benchmark/${TAG}_ergebnisse.zip"

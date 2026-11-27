@@ -67,6 +67,39 @@ def append_registry(path: str | Path, entry: dict) -> None:
         stream.write(json.dumps(entry, cls=_Encoder, ensure_ascii=False) + "\n")
 
 
+# Weights and cached features are large and not needed for the analysis.
+PACK_EXCLUDE = ("checkpoint.safetensors", "features_")
+
+
+def pack_results(run_dir: str | Path) -> Path:
+    """Zip a run directory for download: predictions, scores, histories, logs, report; no weights."""
+    import zipfile
+    run_dir = Path(run_dir)
+    archive = run_dir.parent / f"{run_dir.name}_ergebnisse.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for path in sorted(run_dir.rglob("*")):
+            if path.is_file() and not path.name.startswith(PACK_EXCLUDE):
+                zipped.write(path, Path(run_dir.name) / path.relative_to(run_dir))
+    return archive
+
+
+def unpack_results(archive: str | Path, target_dir: str | Path) -> Path:
+    """Extract a results archive; refuses entries that would land outside target_dir."""
+    import zipfile
+    target = Path(target_dir).resolve()
+    with zipfile.ZipFile(archive) as zipped:
+        names = zipped.namelist()
+        for name in names:
+            destination = (target / name).resolve()
+            if target != destination and target not in destination.parents:
+                raise ValueError(f"unsafe path in archive: {name}")
+        zipped.extractall(target)
+    roots = {Path(name).parts[0] for name in names if Path(name).parts}
+    if len(roots) != 1:
+        raise ValueError("archive must contain exactly one run directory")
+    return target / roots.pop()
+
+
 def _git(*args: str) -> str | None:
     try:
         result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=15)

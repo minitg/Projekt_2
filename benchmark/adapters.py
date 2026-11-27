@@ -191,11 +191,14 @@ class TimestralAdapter(Adapter):
 
     @classmethod
     def from_pretrained(cls, device: str, model_id: str = "mistralai/Timestral-5M", revision: str | None = None,
-                        cache_dir=None, local_files_only: bool = False, precision: str = "fp32"):
+                        cache_dir=None, local_files_only: bool = False, precision: str = "fp32",
+                        name: str = "timestral", label: str = "Timestral"):
         from timestral import TimestralForecaster
         path = snapshot(model_id, revision, cache_dir, local_files_only)
         forecaster = TimestralForecaster.from_pretrained(str(path), device=device, local_files_only=True)
-        return cls(forecaster, device, precision, {"model_id": model_id, "revision": path.name})
+        adapter = cls(forecaster, device, precision, {"model_id": model_id, "revision": path.name})
+        adapter.name, adapter.label = name, label
+        return adapter
 
     def modules(self):
         return [self.forecaster.model]
@@ -243,20 +246,29 @@ def ttm_branch(length: int) -> str:
 
 
 class TTMAdapter(Adapter):
+    """channel_set 'physical': 6 station variables in original units (rain NaN masked);
+    'all': the same 20 scaled features as TiViT, the LSTM and gradient boosting (equal-information variant)."""
     name = "ttm"
     label = "Tiny Time Mixers"
     signed_log = True
     default_batch_size = 512
     default_ft = {"epochs": 25, "lr_backbone": 1e-4, "head_ratio": 10.0}
 
-    def __init__(self, model, device: str, precision: str = "fp32", metadata: dict | None = None):
+    def __init__(self, model, device: str, precision: str = "fp32", metadata: dict | None = None,
+                 channel_set: str = "physical"):
         super().__init__(device, "fp32")
         if precision != "fp32":
             print("TTM runs in float32; --precision is ignored for this model", flush=True)
+        if channel_set not in {"physical", "all"}:
+            raise ValueError("channel_set must be 'physical' or 'all'")
+        self.channel_set = channel_set
+        if channel_set == "all":
+            self.name, self.label = "ttm_all", "Tiny Time Mixers (20 Kanäle)"
         self.model = model.to(device).eval()
         self.model.requires_grad_(False)
-        self.metadata = {"features": f"point forecasts of 3 target hours x {len(TTM_CHANNELS)} channels",
-                         "channels": TTM_CHANNELS, "context_length": model.config.context_length,
+        channels = TTM_CHANNELS if channel_set == "physical" else "20 scaled shared features"
+        self.metadata = {"features": f"point forecasts of 3 target hours x {model.config.num_input_channels} channels",
+                         "channels": channels, "context_length": model.config.context_length,
                          "prediction_length": model.config.prediction_length,
                          "frequency_token": "hourly" if model.config.resolution_prefix_tuning else None,
                          "versions": {"granite-tsfm": _version("granite-tsfm")}, **(metadata or {})}
@@ -264,23 +276,26 @@ class TTMAdapter(Adapter):
     @classmethod
     def from_pretrained(cls, device: str, length: int, model_id: str = "ibm-granite/granite-timeseries-ttm-r2",
                         revision: str | None = None, cache_dir=None, local_files_only: bool = False,
-                        precision: str = "fp32"):
+                        precision: str = "fp32", channel_set: str = "physical", n_channels: int | None = None):
         from tsfm_public.models.tinytimemixer import TinyTimeMixerForPrediction
         revision = revision or ttm_branch(length)
         path = snapshot(model_id, revision, cache_dir, local_files_only)
         if not (path / "model.safetensors").exists():
             raise FileNotFoundError(f"TTM branch {revision} has no model.safetensors; pickled checkpoints are not loaded")
+        n_channels = n_channels or len(TTM_CHANNELS)
         # A checkpoint config may restrict the forecast channels; this adapter needs all of them.
         model = TinyTimeMixerForPrediction.from_pretrained(
-            str(path), num_input_channels=len(TTM_CHANNELS), prediction_channel_indices=None,
+            str(path), num_input_channels=n_channels, prediction_channel_indices=None,
             exogenous_channel_indices=None, local_files_only=True, use_safetensors=True)
-        return cls(model, device, precision, {"model_id": model_id, "revision": revision, "snapshot": path.name})
+        return cls(model, device, precision, {"model_id": model_id, "revision": revision, "snapshot": path.name},
+                   channel_set=channel_set)
 
     def modules(self):
         return [self.model]
 
     def make_batch(self, split, idx):
-        return {"channels": to_device(split.channels[idx], self.device),
+        values = split.channels[idx] if self.channel_set == "physical" else split.x[idx]
+        return {"channels": to_device(values, self.device),
                 "length": split.length, "target_idx": torch.from_numpy(split.target_idx).to(self.device)}
 
     def encode(self, batch):
@@ -298,3 +313,38 @@ class TTMAdapter(Adapter):
             raise ValueError(f"TTM returned {forecast.shape[2]} channels, {channels.shape[2]} expected")
         selected = forecast[:, batch["target_idx"], :]
         return selected.reshape(len(selected), -1).float()
+
+
+class SequenceClassifier(nn.Module):
+    """Classical deep reference: two-layer LSTM over the 48 h x 20 features, trained from scratch."""
+
+    def __init__(self, n_features: int, hidden_size: int = 64, num_layers: int = 2, dropout: float = 0.2):
+        super().__init__()
+        self.lstm = nn.LSTM(n_features, hidden_size, num_layers=num_layers, batch_first=True, dropout=dropout)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden_size, 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.lstm(x)
+        return self.head(out[:, -1])
+
+
+class LSTMAdapter(Adapter):
+    """encode() returns class logits, so the benchmark uses an identity head for this model."""
+    name = "lstm"
+    label = "LSTM (von Grund auf trainiert)"
+    default_batch_size = 256
+
+    def __init__(self, device: str, n_features: int, hidden_size: int = 64, num_layers: int = 2, dropout: float = 0.2):
+        super().__init__(device, "fp32")
+        self.model = SequenceClassifier(n_features, hidden_size, num_layers, dropout).to(device)
+        self.metadata = {"architecture": f"LSTM {num_layers}x{hidden_size}, dropout {dropout}, linear head",
+                         "input": "48 h x 20 scaled shared features"}
+
+    def modules(self):
+        return [self.model]
+
+    def make_batch(self, split, idx):
+        return {"x": to_device(split.x[idx], self.device)}
+
+    def encode(self, batch):
+        return self.model(batch["x"])

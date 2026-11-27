@@ -1,4 +1,7 @@
-"""Train/evaluate supervised precipitation adapters on frozen local forecasters."""
+"""Train/evaluate supervised precipitation adapters on frozen local forecasters.
+
+Legacy (Chronos-2/Timestral, frozen only). The model comparison uses run_benchmark.py.
+"""
 from __future__ import annotations
 
 import argparse

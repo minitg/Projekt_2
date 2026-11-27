@@ -8,11 +8,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from benchmark.adapters import TiViTAdapter, TimestralAdapter, TTMAdapter, ttm_branch
+from benchmark.adapters import LSTMAdapter, TiViTAdapter, TimestralAdapter, TTMAdapter, ttm_branch
 from benchmark.common import block_bootstrap_ci, class_metrics, paired_difference_ci, per_case_scores
 from benchmark.data import SplitData, TTM_CHANNELS
 from benchmark.heads import FeatureHead, fit_probe
-from benchmark.stages import load_finetuned, measure_latency, predict_probabilities, run_finetune, run_frozen, run_hgb_baseline
+from benchmark.stages import (load_finetuned, measure_latency, predict_probabilities, run_count_baselines, run_finetune,
+                              run_frozen, run_hgb_baseline, run_lstm)
 
 LENGTH = 4
 
@@ -27,6 +28,7 @@ def synthetic_split(name: str, n: int, seed: int, horizon: int = 3) -> SplitData
     channels = np.concatenate([rain[:, :, None], rng.normal(size=(n, 48, len(TTM_CHANNELS) - 1)).astype(np.float32)], axis=2)
     cases = pd.DataFrame({"case_id": [f"{name}_{i}" for i in range(n)],
                           "issue_time": pd.date_range("2024-01-01", periods=n, freq="97h", tz="UTC")})
+    cases["target_end_inclusive"] = cases.issue_time + pd.Timedelta(hours=horizon)
     return SplitData(
         split=name, horizon=horizon, cases=cases, y=y, x=rng.normal(size=(n, 48, 20)).astype(np.float32),
         target=rain, past=rng.normal(size=(n, 15, 48)).astype(np.float32), past_names=[f"p{i}" for i in range(15)],
@@ -48,10 +50,10 @@ def tiny_timestral(device="cpu"):
     return TimestralForecaster(model.to(device).eval())
 
 
-def tiny_ttm():
+def tiny_ttm(channels: int = len(TTM_CHANNELS)):
     from tsfm_public.toolkit.get_model import get_random_ttm
     torch.manual_seed(0)
-    return get_random_ttm(52, 16, size="small", num_input_channels=len(TTM_CHANNELS))
+    return get_random_ttm(52, 16, size="small", num_input_channels=channels)
 
 
 def get_random_ttm_single_channel():
@@ -293,19 +295,24 @@ class StageTests(unittest.TestCase):
 
 
 def build_synthetic_run(root: Path, horizons=(3, 6)) -> None:
-    """Tiny TTM x frozen + 2 fine-tuning seeds + tabular reference in the real run layout."""
+    """Tiny TTM variants (frozen + 2 fine-tuning seeds), LSTM (2 seeds), gradient boosting and count baselines."""
     for horizon in horizons:
         splits = {n: synthetic_split(n, size, i, horizon) for i, (n, size) in enumerate(
             [("train", 60), ("validation", 45), ("evaluation", 60)])}
-        for name, adapter in (("ttm", TTMAdapter(tiny_ttm(), "cpu")),):
-            base = root / f"h{horizon:02d}" / name
+        adapters = [TTMAdapter(tiny_ttm(), "cpu"), TTMAdapter(tiny_ttm(20), "cpu", channel_set="all")]
+        for adapter in adapters:
+            base = root / f"h{horizon:02d}" / adapter.name
             common = {"tag": "synthetic", "load_seconds": 0.5, "batch_size": 32}
             frozen = run_frozen(adapter, splits, base / "frozen", batch_size=32, common=common, latency_cases=8, c_grid=(.1, 1.0))
             for seed in (0, 1):
                 run_finetune(adapter, splits, frozen["probe"], base / "finetuned" / f"lr1e-04_seed{seed}", batch_size=32,
                              epochs=2, lr_backbone=1e-4, head_ratio=10.0, seed=seed, common=common, latency_cases=8,
                              save_checkpoint=False)
+        for seed in (0, 1):
+            run_lstm(LSTMAdapter("cpu", 20), splits, root / f"h{horizon:02d}" / "lstm" / "supervised" / f"seed{seed}",
+                     seed=seed, common={"tag": "synthetic"}, epochs=2, batch_size=32, latency_cases=8)
         run_hgb_baseline(splits, root / f"h{horizon:02d}" / "hgb" / "supervised", common={"tag": "synthetic"})
+        run_count_baselines(splits, root / f"h{horizon:02d}", threshold=3.0, common={"tag": "synthetic"})
 
 
 class AnalysisTests(unittest.TestCase):
@@ -338,9 +345,50 @@ class AnalysisTests(unittest.TestCase):
             self.assertIn("Beste Wahrscheinlichkeitsgüte", findings)
             summary = pd.read_csv(root / "report" / "summary_evaluation.csv")
             self.assertIn("climatology", set(summary.model))
+            self.assertTrue({"ttm", "ttm_all", "lstm", "hgb", "markov", "saisonal"} <= set(summary.model))
             self.assertTrue(summary.query("stage == 'finetuned'").n_runs.eq(2).all())
+            self.assertEqual(int(summary.query("model == 'lstm'").n_runs.iloc[0]), 2)
             pairs = pd.read_csv(root / "report" / "paired_comparisons.csv")
             self.assertTrue(pairs.a.str.contains("climatology").any() or pairs.b.str.contains("climatology").any())
+            # Raw metrics recomputed from predictions agree with the per-run scores.
+            scores = pd.read_csv(root / "h03" / "hgb" / "supervised" / "scores.csv").set_index("split")
+            raw = summary.query("model == 'hgb' and horizon_h == 3").iloc[0]
+            self.assertAlmostEqual(raw.brier_multiclass, scores.loc["evaluation", "brier_multiclass"], places=9)
+            calibrated = pd.read_csv(root / "report" / "summary_evaluation_kalibriert.csv")
+            self.assertTrue(calibrated.query("model != 'climatology'").temperature.gt(0).all())
+            self.assertTrue((root / "analysis_kalibriert" / "befunde.md").exists())
+            self.assertIn("temperatur-kalibriert", (root / "analysis_kalibriert" / "befunde.md").read_text(encoding="utf-8"))
+
+    def test_results_archive_roundtrip_excludes_weights_and_rejects_unsafe_paths(self):
+        import zipfile
+        from benchmark.common import pack_results, unpack_results
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "runs" / "demo"
+            (run / "h03" / "ttm" / "frozen").mkdir(parents=True)
+            (run / "h03" / "ttm" / "frozen" / "run.json").write_text("{}")
+            (run / "h03" / "ttm" / "frozen" / "checkpoint.safetensors").write_bytes(b"x" * 10)
+            archive = pack_results(run)
+            with zipfile.ZipFile(archive) as zipped:
+                names = zipped.namelist()
+            self.assertIn("demo/h03/ttm/frozen/run.json", [n.replace("\\", "/") for n in names])
+            self.assertFalse(any("checkpoint" in n for n in names))
+            extracted = unpack_results(archive, root / "local")
+            self.assertTrue((extracted / "h03" / "ttm" / "frozen" / "run.json").exists())
+            evil = root / "evil.zip"
+            with zipfile.ZipFile(evil, "w") as zipped:
+                zipped.writestr("../outside.txt", "x")
+            with self.assertRaises(ValueError):
+                unpack_results(evil, root / "local2")
+
+    def test_temperature_fit_recovers_overconfidence(self):
+        from benchmark.report import apply_temperature, fit_temperature
+        rng = np.random.default_rng(6)
+        logits = rng.normal(size=(4000, 3)) * 2
+        true_p = np.exp(logits) / np.exp(logits).sum(1, keepdims=True)
+        y = np.array([rng.choice(3, p=p) for p in true_p])
+        overconfident = apply_temperature(true_p, 0.5)  # sharpened by a factor 2
+        self.assertAlmostEqual(fit_temperature(overconfident, y), 2.0, delta=0.2)
 
     def test_latex_marks_the_best_value_and_escapes_text(self):
         from benchmark.analysis import to_latex

@@ -1,3 +1,4 @@
+# Legacy: only for train_foundation_classifiers.py (Chronos-2). The model comparison uses requirements-benchmark.txt.
 # Optional local inference and supervised three-class adapters (Python >=3.10).
 numpy>=1.24
 pandas>=2.2

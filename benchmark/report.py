@@ -15,8 +15,8 @@ HEADLINE_METRICS = ["brier_multiclass", "brier_skill_vs_climatology", "rps", "lo
                     "accuracy", "wet_auc", "wet_ap", "heavy_auc", "heavy_ap", "class2_recall", "class2_precision",
                     "class2_f1", "ece_wet", "class0_recall", "class1_recall", "class0_precision", "class1_precision",
                     "class0_f1", "class1_f1"]
-TIMING_COLUMNS = ["fine_tuning_seconds", "fine_tuning_wall_seconds", "seconds_per_epoch", "epochs_run", "best_epoch",
-                  "time_to_best_epoch_seconds", "feature_and_probe_seconds", "latency_batch1_p50_ms",
+TIMING_COLUMNS = ["fine_tuning_seconds", "fine_tuning_wall_seconds", "fit_seconds", "seconds_per_epoch", "epochs_run",
+                  "best_epoch", "time_to_best_epoch_seconds", "feature_and_probe_seconds", "latency_batch1_p50_ms",
                   "latency_batch1_p95_ms", "ms_per_case_batched", "cases_per_second_batched", "peak_gpu_memory_gb",
                   "inference_peak_gpu_memory_gb", "params_total", "params_trainable_in_stage", "load_seconds", "device",
                   "precision", "batch_size"]
@@ -35,6 +35,7 @@ class Entry:
     probs: np.ndarray  # (seeds, cases, 3)
     seeds: list = field(default_factory=list)
     run_dirs: list = field(default_factory=list)
+    temperatures: list = field(default_factory=list)
 
     @property
     def key(self) -> tuple:
@@ -59,18 +60,20 @@ class ReportData:
     summary_validation: pd.DataFrame
     pairs: pd.DataFrame
     entries: list
+    calibrated: bool = False
 
 
 def collect_runs(run_dir: Path) -> list[dict]:
     runs = []
-    for path in sorted(run_dir.glob("h*/*/*/run.json")) + sorted(run_dir.glob("h*/*/finetuned/*/run.json")):
+    paths = sorted(set(run_dir.glob("h*/*/*/run.json")) | set(run_dir.glob("h*/*/*/*/run.json")))
+    for path in paths:
         record = read_json(path)
         if record.get("status") != "complete" or not (path.parent / "scores.csv").exists():
             continue
         record["dir"] = path.parent
         training = record.get("training", {})
         record["seed"] = training.get("seed", 0)
-        record["lr"] = training.get("lr_backbone")
+        record["lr"] = training.get("lr_backbone", training.get("lr"))
         runs.append(record)
     return runs
 
@@ -82,16 +85,16 @@ def _timing_row(record: dict) -> dict:
     if not batch and "inference_ms_per_case_evaluation" in timing:  # CPU-only reference models
         batch = {"ms_per_case_mean": timing["inference_ms_per_case_evaluation"],
                  "cases_per_second": 1000 / timing["inference_ms_per_case_evaluation"]}
-    frozen_seconds = sum(v for k, v in timing.items()
-                         if k.startswith(("encode_", "probe_fit", "search_fit", "final_fit")))
+    frozen_seconds = sum(v for k, v in timing.items() if k.startswith(("encode_", "probe_fit")))
     parameters = record.get("parameters", {})
     return {
         "load_seconds": record.get("load_seconds"),
         "fine_tuning_seconds": training.get("fine_tuning_seconds"),
+        "fit_seconds": training.get("fit_seconds"),  # supervised/reference models trained from scratch
         "seconds_per_epoch": training.get("seconds_per_epoch"),
         "epochs_run": training.get("epochs_run"), "best_epoch": training.get("best_epoch"),
         "time_to_best_epoch_seconds": training.get("time_to_best_epoch_seconds"),
-        "feature_and_probe_seconds": frozen_seconds if record["stage"] != "finetuned" else None,
+        "feature_and_probe_seconds": frozen_seconds if record["stage"] == "frozen" else None,
         "latency_batch1_p50_ms": latency.get("batch_1", {}).get("p50_ms"),
         "latency_batch1_p95_ms": latency.get("batch_1", {}).get("p95_ms"),
         "ms_per_case_batched": batch.get("ms_per_case_mean"), "cases_per_second_batched": batch.get("cases_per_second"),
@@ -145,32 +148,81 @@ def summarize(headline: pd.DataFrame, split: str = "evaluation") -> pd.DataFrame
     return pd.DataFrame(rows)
 
 
-def load_entries(headline: pd.DataFrame, runs: list[dict]) -> list[Entry]:
-    """Evaluation predictions of every headline model (all seeds) plus the climatology reference."""
+def fit_temperature(p_val: np.ndarray, y_val: np.ndarray) -> float:
+    """Single temperature minimizing validation log-loss (post-hoc calibration, same for every model)."""
+    from scipy.optimize import minimize_scalar
+    log_p = np.log(np.clip(p_val, 1e-12, 1.0))
+    index = np.arange(len(y_val))
+
+    def nll(log_t: float) -> float:
+        z = log_p / np.exp(log_t)
+        z -= z.max(axis=1, keepdims=True)
+        return float(-(z[index, y_val] - np.log(np.exp(z).sum(axis=1))).mean())
+
+    return float(np.exp(minimize_scalar(nll, bounds=(-3.0, 3.0), method="bounded").x))
+
+
+def apply_temperature(p: np.ndarray, temperature: float) -> np.ndarray:
+    z = np.log(np.clip(p, 1e-12, 1.0)) / temperature
+    z -= z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def train_prior(runs: list[dict], horizon: int) -> np.ndarray | None:
+    counts = next((np.array(r["data"]["class_counts"]["train"], dtype=float) for r in runs
+                   if r["horizon_h"] == horizon and "class_counts" in r.get("data", {})), None)
+    return None if counts is None else counts / counts.sum()
+
+
+def load_entries(headline: pd.DataFrame, runs: list[dict], calibrate: bool = False) -> list[Entry]:
+    """Evaluation predictions of every headline model (all seeds) plus the climatology reference.
+
+    calibrate=True rescales each run's probabilities with a temperature fitted on its validation predictions.
+    """
     entries = []
     evaluation = headline[headline.split == "evaluation"]
     for (horizon, model, stage), group in evaluation.groupby(["horizon_h", "model", "stage"]):
         group = group.sort_values("seed")
-        frames = []
+        frames, probs, temperatures = [], [], []
         for directory in group.run_dir:
             frame = pd.read_parquet(Path(directory) / "predictions.parquet")
-            frames.append(frame[frame.split == "evaluation"].sort_values("case_id").reset_index(drop=True))
+            evaluation_frame = frame[frame.split == "evaluation"].sort_values("case_id").reset_index(drop=True)
+            p = evaluation_frame[["p_class0", "p_class1", "p_class2"]].to_numpy()
+            if calibrate:
+                validation = frame[frame.split == "validation"]
+                temperature = fit_temperature(validation[["p_class0", "p_class1", "p_class2"]].to_numpy(),
+                                              validation.target_class.to_numpy(dtype=int))
+                p = apply_temperature(p, temperature)
+                temperatures.append(temperature)
+            frames.append(evaluation_frame)
+            probs.append(p)
         if any(not f.case_id.equals(frames[0].case_id) for f in frames):
             raise ValueError(f"seeds of {model}/{stage} disagree on the evaluation cases")
-        probs = np.stack([f[["p_class0", "p_class1", "p_class2"]].to_numpy() for f in frames])
         entries.append(Entry(int(horizon), model, stage, group.label.iloc[0], frames[0].case_id.to_numpy(),
                              frames[0].target_class.to_numpy(), pd.DatetimeIndex(pd.to_datetime(frames[0].issue_time)),
-                             probs, group.seed.tolist(), group.run_dir.tolist()))
+                             np.stack(probs), group.seed.tolist(), group.run_dir.tolist(), temperatures))
     for horizon in sorted({e.horizon for e in entries}):
         reference = next(e for e in entries if e.horizon == horizon)
-        counts = next((np.array(r["data"]["class_counts"]["train"], dtype=float) for r in runs
-                       if r["horizon_h"] == horizon and "class_counts" in r.get("data", {})), None)
-        if counts is None:
+        prior = train_prior(runs, horizon)
+        if prior is None:
             continue
-        prior = counts / counts.sum()
         entries.append(Entry(horizon, "climatology", "reference", "Klimatologie", reference.case_ids, reference.y,
                              reference.issue_time, np.tile(prior, (1, len(reference.y), 1)), [0], []))
     return entries
+
+
+def entry_metrics(entry: Entry, prior) -> dict:
+    """Evaluation metrics as mean (and std) over the entry's seeds."""
+    per_seed = [class_metrics(entry.y, p, prior) for p in entry.probs]
+    row = {"horizon_h": entry.horizon, "model": entry.model, "stage": entry.stage}
+    for metric in HEADLINE_METRICS:
+        values = np.array([s[metric] for s in per_seed], dtype=float)
+        row[metric] = float(values.mean())
+        row[f"{metric}_std"] = float(values.std()) if len(values) > 1 else np.nan
+    if entry.temperatures:
+        row["temperature"] = float(np.mean(entry.temperatures))
+    return row
 
 
 def climatology_row(entry: Entry) -> dict:
@@ -243,39 +295,51 @@ def write_summary(path: Path, summary: pd.DataFrame, pairs: pd.DataFrame, run_di
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def build_data(run_dir: Path, n_boot: int = 1000) -> ReportData | None:
+def build_data(run_dir: Path, n_boot: int = 1000, calibrate: bool = False) -> ReportData | None:
     run_dir = Path(run_dir)
     runs = collect_runs(run_dir)
     if not runs:
         return None
     table = long_table(runs)
     headline = select_headline(table)
-    entries = load_entries(headline, runs)
-    summary = summarize(headline).merge(intervals_table(entries, n_boot), on=["horizon_h", "model", "stage"], how="left")
+    entries = load_entries(headline, runs, calibrate)
+    timing = summarize(headline)
+    timing = timing.drop(columns=[c for c in timing if any(c == m or c == f"{m}_std" for m in HEADLINE_METRICS)])
+    metrics = pd.DataFrame([entry_metrics(e, train_prior(runs, e.horizon)) for e in entries if e.model != "climatology"])
+    summary = timing.merge(metrics, on=["horizon_h", "model", "stage"], how="left")
+    summary = summary.merge(intervals_table(entries, n_boot), on=["horizon_h", "model", "stage"], how="left")
     reference = [climatology_row(e) for e in entries if e.model == "climatology"]
     summary = pd.concat([summary, pd.DataFrame(reference)], ignore_index=True)
     return ReportData(run_dir, runs, table, headline, summary, summarize(headline, "validation"),
-                      pairs_table(entries), entries)
+                      pairs_table(entries), entries, calibrate)
 
 
-def build_report(run_dir: Path, n_boot: int = 1000) -> Path:
-    """Write tables, then the figures/LaTeX/findings of benchmark.analysis."""
-    run_dir = Path(run_dir)
-    data = build_data(run_dir, n_boot)
-    if data is None:
-        print(f"report: no finished runs in {run_dir}", flush=True)
-        return run_dir / "report"
-    out = run_dir / "report"
-    out.mkdir(exist_ok=True)
-    data.table.to_csv(out / "results_long.csv", index=False)
-    data.summary.to_csv(out / "summary_evaluation.csv", index=False)
-    data.summary_validation.to_csv(out / "summary_validation.csv", index=False)
-    data.pairs.to_csv(out / "paired_comparisons.csv", index=False)
-    finetune = data.table[(data.table.stage == "finetuned") & (data.table.split == "evaluation")]
-    if not finetune.empty:
-        finetune.to_csv(out / "finetune_runs.csv", index=False)  # every LR x seed, with its time
-    write_summary(out / "summary.md", data.summary, data.pairs, run_dir)
+def write_tables(data: ReportData, out: Path, suffix: str = "") -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    data.summary.to_csv(out / f"summary_evaluation{suffix}.csv", index=False)
+    data.pairs.to_csv(out / f"paired_comparisons{suffix}.csv", index=False)
+    write_summary(out / f"summary{suffix}.md", data.summary, data.pairs, data.run_dir)
+    if not suffix:
+        data.table.to_csv(out / "results_long.csv", index=False)
+        data.summary_validation.to_csv(out / "summary_validation.csv", index=False)
+        tuned = data.table[data.table.stage.isin(["finetuned", "supervised"]) & (data.table.split == "evaluation")]
+        if not tuned.empty:
+            tuned.to_csv(out / "finetune_runs.csv", index=False)  # every LR x seed, with its time
+
+
+def build_report(run_dir: Path, n_boot: int = 1000, formats: tuple = ("png",), dpi: int = 170,
+                 calibration: bool = True) -> Path:
+    """Raw probabilities -> report/ + analysis/; temperature-calibrated -> *_kalibriert variants."""
     from benchmark.analysis import build_analysis
-    build_analysis(data, run_dir / "analysis")
-    print(f"report written to {out} and {run_dir / 'analysis'}", flush=True)
+    run_dir = Path(run_dir)
+    out = run_dir / "report"
+    for calibrate in ((False, True) if calibration else (False,)):
+        data = build_data(run_dir, n_boot, calibrate)
+        if data is None:
+            print(f"report: no finished runs in {run_dir}", flush=True)
+            return out
+        suffix = "_kalibriert" if calibrate else ""
+        write_tables(data, out, suffix)
+        build_analysis(data, run_dir / f"analysis{suffix}", formats, dpi)
+        print(f"report written to {out} and {run_dir / ('analysis' + suffix)}", flush=True)
     return out

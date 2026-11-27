@@ -15,11 +15,16 @@ import pandas as pd  # noqa: E402
 
 from benchmark.common import paired_difference_ci, read_json, seed_mean_terms  # noqa: E402
 
-NAMES = {"tivit": "TiViT", "timestral": "Timestral", "ttm": "TTM", "hgb": "Gradient Boosting", "climatology": "Klimatologie"}
-STAGE_NAMES = {"frozen": "eingefroren", "finetuned": "fine-tuned", "supervised": "tabellarisch", "reference": "Referenz"}
-MODEL_ORDER = ["tivit", "timestral", "ttm", "hgb", "climatology"]
+NAMES = {"tivit": "TiViT", "timestral": "Timestral-5M", "timestral_28m": "Timestral-28M", "timestral_209m": "Timestral-209M",
+         "ttm": "TTM", "ttm_all": "TTM (20 Kanäle)", "lstm": "LSTM", "hgb": "Gradient Boosting",
+         "markov": "Markov-Kette", "saisonal": "Saisonal (Monat×Stunde)", "climatology": "Klimatologie"}
+STAGE_NAMES = {"frozen": "eingefroren", "finetuned": "fine-tuned", "supervised": "überwacht", "reference": "Referenz"}
+MODEL_ORDER = ["tivit", "timestral", "timestral_28m", "timestral_209m", "ttm", "ttm_all", "lstm", "hgb", "markov",
+               "saisonal", "climatology"]
 STAGE_ORDER = ["frozen", "finetuned", "supervised", "reference"]
-COLORS = {"tivit": "#1f77b4", "timestral": "#d95f02", "ttm": "#1b9e77", "hgb": "#7570b3", "climatology": "#7f7f7f"}
+COLORS = {"tivit": "#1f77b4", "timestral": "#d95f02", "timestral_28m": "#e6550d", "timestral_209m": "#a63603",
+          "ttm": "#1b9e77", "ttm_all": "#66c2a5", "lstm": "#e7298a", "hgb": "#7570b3", "markov": "#a6761d",
+          "saisonal": "#e6ab02", "climatology": "#7f7f7f"}
 MARKERS = {"frozen": "o", "finetuned": "s", "supervised": "D", "reference": "X"}
 CLASS_NAMES = ["Klasse 0 (trocken)", "Klasse 1 (leicht)", "Klasse 2 (stark)"]
 MONTHS = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"]
@@ -59,6 +64,10 @@ class Context:
         for extension in self.formats:
             fig.savefig(self.out / "abbildungen" / f"{name}.{extension}", dpi=self.dpi, bbox_inches="tight")
         plt.close(fig)
+
+    @property
+    def note(self) -> str:
+        return " – temperatur-kalibriert auf Validation" if getattr(self.data, "calibrated", False) else ""
 
 
 def _setup_style() -> None:
@@ -105,7 +114,7 @@ def fig_overview(ctx: Context, horizon: int) -> None:
         ax.set_yticks(range(len(summary)))
         ax.set_yticklabels([display(m, s) for m, s in zip(summary.model, summary.stage)])
     fig.suptitle(f"Evaluation 2024, Horizont {horizon} h: Mittel über Seeds, 95%-Intervall (Block-Bootstrap über Tage); "
-                 "gepunktete Linie = Klimatologie")
+                 f"gepunktete Linie = Klimatologie{ctx.note}")
     fig.tight_layout()
     ctx.save(fig, f"01_uebersicht_h{horizon:02d}")
 
@@ -174,7 +183,7 @@ def fig_calibration(ctx: Context, horizon: int) -> None:
                 xlim=(0, limit), ylim=(0, limit))
         bottom.set(title="Verteilung der Vorhersagen (Schärfe)", xlabel="vorhergesagte Wahrscheinlichkeit", ylabel="Fälle (log)")
         top.legend(loc="upper left")
-    fig.suptitle(f"Zuverlässigkeit, Horizont {horizon} h (Dezil-Bins, erster Seed)")
+    fig.suptitle(f"Zuverlässigkeit, Horizont {horizon} h (Dezil-Bins, erster Seed){ctx.note}")
     fig.tight_layout()
     ctx.save(fig, f"03_kalibrierung_h{horizon:02d}")
 
@@ -317,14 +326,17 @@ def fig_finetune_gain(ctx: Context, horizon: int) -> None:
 
 
 def cost_frame(summary: pd.DataFrame) -> pd.DataFrame:
-    """Minutes needed to obtain each model: frozen = features + probe, fine-tuned = frozen cost + fine-tuning."""
+    """Minutes to obtain each model: frozen = features + probe, fine-tuned = frozen + fine-tuning, others = training."""
     frame = summary.copy()
     frozen = frame[frame.stage == "frozen"].set_index("model").feature_and_probe_seconds
     cost = []
     for row in frame.itertuples():
-        base = row.feature_and_probe_seconds
-        if row.stage == "finetuned":
+        if row.stage == "frozen":
+            base = row.feature_and_probe_seconds
+        elif row.stage == "finetuned":
             base = (frozen.get(row.model, 0) or 0) + (row.fine_tuning_seconds or 0)
+        else:
+            base = row.fit_seconds
         cost.append(base / 60 if base is not None and np.isfinite(base) else np.nan)
     frame["cost_minutes"] = cost
     return frame
@@ -360,24 +372,26 @@ def fig_pareto(ctx: Context, horizon: int) -> None:
         ax.axhline(0, color="#7f7f7f", lw=0.8)
         ax.set(xlabel=xlabel, ylabel="Brier-Skill gegen Klimatologie (höher besser)")
     axes[0].set_title("Güte gegen Inferenzzeit")
-    axes[1].set_title("Güte gegen Trainingsaufwand (Features + Klassifikationsschicht [+ Fine-Tuning])")
-    fig.suptitle(f"Güte-Kosten-Abwägung, Horizont {horizon} h (oben links ist am besten)")
+    axes[1].set_title("Güte gegen Trainingsaufwand (Features + Schicht [+ Fine-Tuning] bzw. Training)")
+    fig.suptitle(f"Güte-Kosten-Abwägung, Horizont {horizon} h (oben links ist am besten){ctx.note}")
     fig.tight_layout()
     ctx.save(fig, f"08_guete_vs_zeit_h{horizon:02d}")
 
 
 def fig_learning_curves(ctx: Context, horizon: int) -> None:
-    runs = [r for r in ctx.data.runs if r["horizon_h"] == horizon and r["stage"] == "finetuned" and (r["dir"] / "history.csv").exists()]
+    runs = [r for r in ctx.data.runs if r["horizon_h"] == horizon and r["stage"] in ("finetuned", "supervised")
+            and (r["dir"] / "history.csv").exists()]
     if not runs:
-        raise ValueError("no fine-tuning histories")
+        raise ValueError("no training histories")
     headline = set(ctx.data.headline[ctx.data.headline.split == "evaluation"].run_dir)
     validation = ctx.data.summary_validation
     fig, axes = plt.subplots(1, 2, figsize=(14, 4.8), sharey=True)
     for r in runs:
         history = pd.read_csv(r["dir"] / "history.csv")
         chosen = str(r["dir"]) in headline
-        style = _style(r["model"], "finetuned")
-        label = f"{NAMES.get(r['model'], r['model'])} lr={r['lr']:.0e} Seed {r['seed']}" + (" *" if chosen else "")
+        style = _style(r["model"], r["stage"])
+        detail = f" lr={r['lr']:.0e}" if r["stage"] == "finetuned" and r.get("lr") else ""
+        label = f"{NAMES.get(r['model'], r['model'])}{detail} Seed {r['seed']}" + (" *" if chosen else "")
         for ax, x in zip(axes, [history.epoch, history.cumulative_train_seconds / 60]):
             ax.plot(x, history.val_brier, color=style["color"], alpha=1.0 if chosen else 0.35, lw=2 if chosen else 1,
                     marker="o", ms=3, label=label)
@@ -401,17 +415,22 @@ def fig_time_breakdown(ctx: Context, horizon: int) -> None:
     models = [m for m in MODEL_ORDER if m in set(frame.model) and m != "climatology"]
     fig, axes = plt.subplots(1, 2, figsize=(14, 0.8 * len(models) + 2.8))
     for i, model in enumerate(models):
-        frozen = frame[(frame.model == model) & (frame.stage.isin(["frozen", "supervised"]))]
-        tuned = frame[(frame.model == model) & (frame.stage == "finetuned")]
-        parts = [("Modell laden", float(frozen.load_seconds.iloc[0] or 0) / 60 if len(frozen) else 0),
-                 ("Features + Klassifikationsschicht", float(frozen.feature_and_probe_seconds.iloc[0] or 0) / 60 if len(frozen) else 0),
-                 ("Fine-Tuning", float(tuned.fine_tuning_seconds.iloc[0] or 0) / 60 if len(tuned) else 0)]
+        rows = frame[frame.model == model].set_index("stage")
+
+        def value(stage, column):
+            return float(rows.loc[stage, column] or 0) / 60 if stage in rows.index and pd.notna(rows.loc[stage, column]) else 0.0
+
+        load_stage = next((s for s in ("frozen", "supervised", "reference") if s in rows.index), None)
+        parts = [("Modell laden", value(load_stage, "load_seconds") if load_stage else 0.0),
+                 ("Features + Klassifikationsschicht", value("frozen", "feature_and_probe_seconds")),
+                 ("Training von Grund auf", value("supervised", "fit_seconds") + value("reference", "fit_seconds")),
+                 ("Fine-Tuning", value("finetuned", "fine_tuning_seconds"))]
         left = 0.0
-        for (name, minutes), color in zip(parts, ["#bbbbbb", COLORS[model], "#222222"]):
+        for (name, minutes), color in zip(parts, ["#bbbbbb", COLORS.get(model, "#444444"), "#fdae6b", "#222222"]):
             axes[0].barh(i, minutes, left=left, color=color, edgecolor="white", label=name if i == 0 else None)
             left += minutes
     axes[0].set_yticks(range(len(models)))
-    axes[0].set_yticklabels([NAMES[m] for m in models])
+    axes[0].set_yticklabels([NAMES.get(m, m) for m in models])
     axes[0].invert_yaxis()
     axes[0].set(title="Einmaliger Aufwand [min]", xlabel="Minuten")
     axes[0].legend(loc="lower right")
@@ -510,6 +529,7 @@ def runtime_table(ctx: Context, horizon: int) -> pd.DataFrame:
         "Modell": [NAMES.get(m, m) for m in frame.model], "Stufe": [STAGE_NAMES.get(s, s) for s in frame.stage],
         "Laden [s]": frame.load_seconds, "Aufwand [min]": frame.cost_minutes, "Fine-Tuning [min]": frame.fine_tuning_seconds / 60,
         "Fine-Tuning inkl. Validierung [min]": frame.fine_tuning_wall_seconds / 60,
+        "Training von Grund auf [min]": frame.fit_seconds / 60,
         "s/Epoche": frame.seconds_per_epoch, "Epochen": frame.epochs_run, "p50 Einzelfall [ms]": frame.latency_batch1_p50_ms,
         "p95 Einzelfall [ms]": frame.latency_batch1_p95_ms, "ms/Fall (Batch)": frame.ms_per_case_batched,
         "Fälle/s": frame.cases_per_second_batched, "GPU-Spitze Training [GB]": frame.peak_gpu_memory_gb,
@@ -588,7 +608,7 @@ def _pair(pairs: pd.DataFrame, horizon: int, a: str, b: str, metric: str = "brie
 def findings(ctx: Context, horizons: list[int]) -> str:
     data = ctx.data
     environment = read_json(data.run_dir / "environment.json") if (data.run_dir / "environment.json").exists() else {}
-    lines = [f"# Befunde: {data.run_dir.name}", "",
+    lines = [f"# Befunde: {data.run_dir.name}{ctx.note}", "",
              "Automatisch aus den Ergebnissen erzeugt. Aussagen zu Unterschieden stützen sich auf das 95%-Intervall des gepaarten "
              "Block-Bootstraps (Tage als Blöcke); `signifikant` heißt, dass das Intervall die 0 nicht enthält.", ""]
     if any(r.get("subset_run") for r in data.runs):
@@ -616,7 +636,7 @@ def findings(ctx: Context, horizons: list[int]) -> str:
                 lines += [f"  - gegen {display(second.model, second.stage)}: Differenz {sign * pair.mean_difference_a_minus_b:+.4f} "
                           f"[{min(sign * pair.ci_low, sign * pair.ci_high):+.4f}; {max(sign * pair.ci_low, sign * pair.ci_high):+.4f}], "
                           f"{'signifikant' if pair.significant_95 else 'nicht signifikant'}."]
-        for reference in ("climatology/reference", "hgb/supervised"):
+        for reference in ("climatology/reference", "markov/reference", "hgb/supervised", "lstm/supervised"):
             if key(best) == reference:
                 continue
             pair, sign = _pair(data.pairs, h, key(best), reference)
@@ -653,8 +673,9 @@ def findings(ctx: Context, horizons: list[int]) -> str:
             lines += [f"- **Inferenz (Einzelfall, p50):** schnellstes {display(fast.model, fast.stage)} {fast.latency_batch1_p50_ms:.2f} ms, "
                       f"langsamstes {display(slow.model, slow.stage)} {slow.latency_batch1_p50_ms:.2f} ms."]
         lines += ["", "- Einschränkungen: Evaluation 2024 war schon vorher einsehbar und ist kein unberührter Test; "
-                      "Validation steuert Regularisierung, Lernrate und Abbruch; Informationsmengen der Modelle unterscheiden sich "
-                      "(Timestral nutzt bekannte Kalenderkovariaten, TTM nur die Historie von 6 Kanälen).", ""]
+                      "Validation steuert Regularisierung, Lernrate, Abbruch und gegebenenfalls die Temperatur. Eingaben: TiViT, "
+                      "TTM (20 Kanäle), LSTM und Gradient Boosting sehen dieselben 48 h x 20 Merkmale; Timestral dieselbe Historie "
+                      "plus den Kalender der Zielstunden; TTM nur 6 physikalische Kanäle.", ""]
     return "\n".join(lines)
 
 

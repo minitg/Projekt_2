@@ -131,13 +131,16 @@ def write_predictions_and_scores(out_dir: Path, splits: dict[str, SplitData], pr
     return rows
 
 
+def _data_block(splits) -> dict:
+    return {"cases": {name: len(s) for name, s in splits.items()},
+            "class_counts": {n: s.class_counts() for n, s in splits.items()}}
+
+
 def _run_record(common: dict, adapter, stage: str, splits, timers: Timers, **extra) -> dict:
-    counts = {name: len(s) for name, s in splits.items()}
     return {
         "status": "complete", "model": adapter.name, "label": adapter.label, "stage": stage,
         "horizon_h": splits["train"].horizon, "device": adapter.device, "precision": adapter.precision,
-        "adapter": adapter.metadata, "parameters": adapter.parameter_counts(),
-        "data": {"cases": counts, "class_counts": {n: s.class_counts() for n, s in splits.items()}},
+        "adapter": adapter.metadata, "parameters": adapter.parameter_counts(), "data": _data_block(splits),
         "timing_seconds": dict(timers), "code": code_version(), "finished_utc": utc_now(), **common, **extra,
     }
 
@@ -393,7 +396,7 @@ def run_hgb_baseline(splits: dict[str, SplitData], out_dir: Path, *, common: dic
         "training": {"fine_tuning_seconds": None, "fit_seconds": timers["search_fit"] + timers["final_fit"]},
         "latency": {"batch_1": {"p50_ms": float(np.percentile(latencies, 50)), "p95_ms": float(np.percentile(latencies, 95)),
                                 "mean_ms": float(np.mean(latencies))}},
-        "data": {"cases": {n: len(s) for n, s in splits.items()}}, "code": code_version(), **common,
+        "data": _data_block(splits), "code": code_version(), **common,
         "metrics": {r["split"]: {k: v for k, v in r.items() if isinstance(v, float)} for r in rows},
     }
     write_json(out_dir / "run.json", record)
@@ -401,3 +404,125 @@ def run_hgb_baseline(splits: dict[str, SplitData], out_dir: Path, *, common: dic
         append_registry(registry, {"model": "hgb", "stage": "supervised", "horizon_h": train.horizon, "dir": str(out_dir),
                                    "finished_utc": record["finished_utc"]})
     return {"record": record, "rows": rows}
+
+
+def run_lstm(adapter, splits: dict[str, SplitData], out_dir: Path, *, seed: int, common: dict, epochs: int = 40,
+             lr: float = 1e-3, batch_size: int = 256, patience: int = 5, registry: Path | None = None,
+             latency_cases: int = 256) -> dict:
+    """LSTM trained from scratch on the shared 48 h x 20 features; early stopping on validation Brier."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    started = utc_now()
+    set_seed(seed)
+    timers = Timers()
+    device = adapter.device
+    train, val = splits["train"], splits["validation"]
+    identity = torch.nn.Identity()
+    optimizer = torch.optim.AdamW(adapter.parameters(), lr=lr, weight_decay=1e-4)
+    rng = np.random.default_rng(seed)
+    labels = torch.as_tensor(train.y, dtype=torch.long)
+    peak_gpu_memory_gb(device, reset=True)
+    history, best, stale, train_total = [], None, 0, 0.0
+    wall_start = clock()
+    for epoch in range(1, epochs + 1):
+        adapter.train_mode(True)
+        losses = []
+        begin = clock()
+        for idx in batch_indices(len(train), batch_size, rng.permutation(len(train))):
+            loss = F.cross_entropy(adapter.encode(adapter.make_batch(train, idx)), labels[idx].to(device))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)
+            optimizer.step()
+            losses.append(loss.detach().item())
+        train_seconds = clock() - begin
+        train_total += train_seconds
+        p_val, val_seconds = predict_probabilities(adapter, identity, val, batch_size)
+        row = {"epoch": epoch, "train_loss": float(np.mean(losses)), "train_seconds": train_seconds, "val_seconds": val_seconds,
+               "cumulative_train_seconds": train_total, "lr_backbone": lr, "peak_gpu_memory_gb": peak_gpu_memory_gb(device),
+               **_validation_metrics(val, p_val)}
+        history.append(row)
+        if epoch == 1 or epoch % 5 == 0:
+            print(f"  [lstm seed={seed}] epoch {epoch}/{epochs}: loss={row['train_loss']:.4f} val_brier={row['val_brier']:.5f}", flush=True)
+        if best is None or row["val_brier"] < best["val_brier"] - 1e-5:
+            best, stale = {"epoch": epoch, "val_brier": row["val_brier"], "seconds": train_total, "state": adapter.state_dict()}, 0
+        else:
+            stale += 1
+            if stale >= patience:
+                break
+    timers["fit_wall"] = clock() - wall_start
+    training_peak = peak_gpu_memory_gb(device)
+    pd.DataFrame(history).to_csv(out_dir / "history.csv", index=False)
+    adapter.load_state_dict(best["state"])
+    probabilities = {}
+    for name in EVAL_SPLITS:
+        probabilities[name], seconds = predict_probabilities(adapter, identity, splits[name], batch_size, warmup=True)
+        timers[f"encode_{name}"] = seconds
+        timers[f"inference_ms_per_case_{name}"] = 1000 * seconds / len(splits[name])
+    prior = np.bincount(train.y, minlength=3) / len(train)
+    meta = {"model": adapter.name, "stage": "supervised", "horizon_h": train.horizon, "seed": seed, "lr": lr}
+    rows = write_predictions_and_scores(out_dir, splits, probabilities, prior, meta)
+    latency = measure_latency(adapter, identity, splits["evaluation"], n_cases=latency_cases)
+    save_file({k: v.contiguous() for k, v in best["state"].items()}, str(out_dir / "checkpoint.safetensors"))
+    record = _run_record(
+        common, adapter, "supervised", splits, timers, started_utc=started, latency=latency, peak_gpu_memory_gb=training_peak,
+        training={"init": "random", "loss": "cross-entropy, natural class frequencies", "optimizer": "AdamW", "lr": lr,
+                  "batch_size": batch_size, "max_epochs": epochs, "epochs_run": len(history), "best_epoch": best["epoch"],
+                  "seed": seed, "early_stopping": f"validation Brier, patience {patience}", "fine_tuning_seconds": None,
+                  "fit_seconds": train_total, "seconds_per_epoch": train_total / len(history),
+                  "fit_wall_seconds": timers["fit_wall"], "time_to_best_epoch_seconds": best["seconds"]},
+        metrics={r["split"]: {k: v for k, v in r.items() if isinstance(v, float)} for r in rows})
+    write_json(out_dir / "run.json", record)
+    if registry:
+        append_registry(registry, {"model": adapter.name, "stage": "supervised", "horizon_h": train.horizon, "seed": seed,
+                                   "dir": str(out_dir), "fit_seconds": train_total, "finished_utc": record["finished_utc"]})
+    return {"record": record, "rows": rows, "history": history}
+
+
+def last_block_state(split: SplitData, threshold: float) -> np.ndarray:
+    """Class of the last three observed input hours; 3 = unknown (never silently called dry)."""
+    values = split.target[:, -3:]
+    valid = np.isfinite(values).all(axis=1)
+    amount = np.nansum(values, axis=1).round(1)
+    return np.where(valid, np.where(amount == 0, 0, np.where(amount < threshold, 1, 2)), 3)
+
+
+COUNT_BASELINES = {"markov": ("transition_frequency", "Markov-Kette (letzter Block)"),
+                   "saisonal": ("month_and_hour", "Saisonale Klimatologie (Monat x Stunde)")}
+
+
+def run_count_baselines(splits: dict[str, SplitData], base_dir: Path, *, threshold: float, common: dict,
+                        registry: Path | None = None) -> list[dict]:
+    """Fixed-smoothing count tables fitted on train only (same rules as evaluate_precipitation_baselines.py)."""
+    from evaluate_precipitation_baselines import fit_count_baselines, predict_count_baselines
+    train = splits["train"]
+    training = train.cases.assign(target_class=train.y)
+    timers = Timers()
+    with timers.section("fit"):
+        fitted = fit_count_baselines(training, last_block_state(train, threshold))
+    predicted = {}
+    for name in EVAL_SPLITS:
+        begin = time.perf_counter()
+        predicted[name] = predict_count_baselines(fitted, splits[name].cases, last_block_state(splits[name], threshold))
+        timers[f"encode_{name}"] = time.perf_counter() - begin
+        timers[f"inference_ms_per_case_{name}"] = 1000 * timers[f"encode_{name}"] / len(splits[name])
+    prior = np.bincount(train.y, minlength=3) / len(train)
+    results = []
+    for model, (key, label) in COUNT_BASELINES.items():
+        out_dir = base_dir / model / "reference"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        meta = {"model": model, "stage": "reference", "horizon_h": train.horizon, "seed": 0, "lr": float("nan")}
+        rows = write_predictions_and_scores(out_dir, splits, {n: predicted[n][key] for n in EVAL_SPLITS}, prior, meta)
+        record = {"status": "complete", "model": model, "label": label, "stage": "reference", "horizon_h": train.horizon,
+                  "device": "cpu", "precision": "fp64", "started_utc": utc_now(), "finished_utc": utc_now(),
+                  "adapter": {"source": "evaluate_precipitation_baselines.py", "table": key,
+                              "smoothing": "24 prior-equivalent observations, fixed in advance"},
+                  "parameters": {"total": None, "trainable": None}, "timing_seconds": dict(timers),
+                  "training": {"fine_tuning_seconds": None, "fit_seconds": timers["fit"]},
+                  "latency": {}, "data": _data_block(splits), "code": code_version(), **common,
+                  "metrics": {r["split"]: {k: v for k, v in r.items() if isinstance(v, float)} for r in rows}}
+        write_json(out_dir / "run.json", record)
+        if registry:
+            append_registry(registry, {"model": model, "stage": "reference", "horizon_h": train.horizon, "dir": str(out_dir),
+                                       "finished_utc": record["finished_utc"]})
+        results.append(record)
+    return results

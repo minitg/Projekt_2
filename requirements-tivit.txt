@@ -1,10 +1,3 @@
-# Dependencies for the HF CLIP TiViT adaptation (no Timestral installation needed).
-numpy>=1.24
-pandas>=2.2
-pyarrow>=16
-scikit-learn>=1.5
+# TiViT notebook (CPU). Same packages as the benchmark; on a GPU machine use scripts/setup_gpu_env.* instead.
 torch>=2.7
-transformers>=4.45,<6
-matplotlib>=3.8
-Pillow>=10
-safetensors>=0.5
+-r requirements-benchmark.txt
