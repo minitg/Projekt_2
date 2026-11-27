@@ -13,6 +13,7 @@ import argparse
 from datetime import datetime
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import traceback
@@ -35,7 +36,7 @@ FOUNDATION = ("tivit", *TIMESTRAL_SIZES, "ttm", "ttm_all")  # frozen + fine-tune
 SUPERVISED = ("lstm", "hgb")                                # trained from scratch on the shared features
 REFERENCE = ("baselines",)                                  # count tables: Markov chain, seasonal climatology
 MODELS = FOUNDATION + SUPERVISED + REFERENCE
-STAGES = ("check", "data", "frozen", "finetune", "report", "pack")
+STAGES = ("download", "check", "data", "frozen", "finetune", "report", "pack")
 CORE = ["tivit", "timestral", "ttm", "ttm_all", "lstm", "hgb", "baselines"]
 PRESETS = {
     "smoke": {"models": CORE, "horizons": [3], "max_cases": 120, "ft_epochs": 2, "lstm_epochs": 3,
@@ -103,6 +104,8 @@ def parse_args(argv=None):
     parser.add_argument("--ttm-revision", help="default: 52-16-ft-r2.1 (<=16 forecast steps) or 90-30-ft-r2.1")
     parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--no-checkpoints", action="store_true", help="do not save fine-tuned weights")
+    parser.add_argument("--keep-all-checkpoints", action="store_true",
+                        help="keep weights of every learning rate (default: only the LR selected on validation)")
     parser.add_argument("--n-boot", type=int, default=1000, help="bootstrap resamples in the report")
     parser.add_argument("--force", action="store_true", help="recompute finished runs")
     parser.add_argument("--fail-fast", action="store_true", help="stop at the first failing model")
@@ -124,6 +127,47 @@ def ensure_dataset(data_dir: Path) -> None:
     log("classification dataset missing; building it from the audited sources")
     for script in ("build_precipitation_dataset.py", "build_precipitation_classification_dataset.py"):
         subprocess.run([sys.executable, str(ROOT / script)], check=True, cwd=ROOT)
+
+
+def download_models(args) -> None:
+    """Fetch all weights in advance (e.g. on a login node), so compute jobs can use --local-files-only."""
+    from benchmark.adapters import TTM_BRANCHES, snapshot
+    for name in args.models:
+        if name == "tivit":
+            weights = args.clip_dir / "model.safetensors"
+            ok = weights.exists() and weights.stat().st_size > 10_000_000
+            log(f"  tivit: {'ok' if ok else 'MISSING (git lfs pull, or python scripts/download_clip_checkpoint.py)'} {weights}")
+        elif name in TIMESTRAL_SIZES:
+            model_id = (args.timestral_model if name == "timestral" and args.timestral_model else TIMESTRAL_SIZES[name][0])
+            revision = args.timestral_revision if name == "timestral" else None
+            log(f"  {name}: {snapshot(model_id, revision, args.cache_dir, args.local_files_only)}")
+        elif name in ("ttm", "ttm_all"):
+            revisions = [args.ttm_revision] if args.ttm_revision else [r for _, r in TTM_BRANCHES]
+            for revision in revisions:
+                log(f"  {name} {revision}: {snapshot(args.ttm_model, revision, args.cache_dir, args.local_files_only)}")
+
+
+def prune_checkpoints(finetuned_dir: Path) -> None:
+    """Delete weights of learning rates that lost on mean validation Brier (the report selects the same LR)."""
+    import pandas as pd
+    rows = []
+    for directory in finetuned_dir.glob("lr*_seed*"):
+        if is_done(directory):
+            scores = pd.read_csv(directory / "scores.csv").set_index("split")
+            rows.append({"dir": directory, "lr": directory.name.split("_seed")[0],
+                         "brier": scores.loc["validation", "brier_multiclass"]})
+    if len({r["lr"] for r in rows}) < 2:
+        return
+    frame = pd.DataFrame(rows)
+    best = frame.groupby("lr").brier.mean().idxmin()
+    freed = 0
+    for directory in frame[frame.lr != best].dir:
+        checkpoint = directory / "checkpoint.safetensors"
+        if checkpoint.exists():
+            freed += checkpoint.stat().st_size
+            checkpoint.unlink()
+    if freed:
+        log(f"  kept checkpoints of {best} only; freed {freed / 1e9:.1f} GB")
 
 
 def build_adapter(name: str, args, device: str, splits):
@@ -223,6 +267,8 @@ def run_foundation(name, args, device, splits, base: Path, common: dict, registr
                 metrics, training = result["record"]["metrics"]["evaluation"], result["record"]["training"]
                 log(f"[{name}] finetuned: eval Brier {metrics['brier_multiclass']:.5f}, macro-F1 {metrics['macro_f1']:.3f}, "
                     f"{training['fine_tuning_seconds']:.0f}s training, best epoch {training['best_epoch']}")
+        if not args.keep_all_checkpoints:
+            prune_checkpoints(base / "finetuned")
     del adapter
 
 
@@ -253,6 +299,14 @@ def run_supervised(name, args, device, splits, base: Path, common: dict, registr
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if set(args.stages) <= {"download", "data"}:  # preparation only; no run directory
+        if "download" in args.stages:
+            log(f"downloading weights for {args.models} into {args.cache_dir}")
+            download_models(args)
+        if "data" in args.stages:
+            ensure_dataset(args.data_dir)
+            log(f"dataset ready: {args.data_dir}")
+        return 0
     run_dir = args.out_dir / args.tag
     run_dir.mkdir(parents=True, exist_ok=True)
     sys.stdout = Tee(sys.__stdout__, run_dir / "run.log")
@@ -279,6 +333,12 @@ def main(argv=None) -> int:
     bundle = load_classification_bundle(args.data_dir)
     fingerprint = file_sha256(args.data_dir / "manifest.json")
     log(f"models {args.models}, horizons {args.horizons}, seeds {args.seeds}, LR x {args.lr_multipliers}")
+    free_gb = shutil.disk_usage(run_dir).free / 1e9
+    if free_gb < 30:
+        log(f"WARNING: only {free_gb:.0f} GB free; fine-tuned checkpoints of large models need several GB each "
+            "(use --no-checkpoints if space is short)")
+    if "download" in args.stages:
+        download_models(args)
     if "check" in args.stages:
         failed = check_models(args, device, bundle)
         if failed:

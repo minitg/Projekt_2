@@ -381,6 +381,23 @@ class AnalysisTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 unpack_results(evil, root / "local2")
 
+    def test_prune_keeps_only_checkpoints_of_the_validation_selected_learning_rate(self):
+        from run_benchmark import prune_checkpoints
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "finetuned"
+            briers = {"lr1e-05": [0.30, 0.32], "lr3e-05": [0.25, 0.27]}
+            for lr, values in briers.items():
+                for seed, value in enumerate(values):
+                    run = root / f"{lr}_seed{seed}"
+                    run.mkdir(parents=True)
+                    (run / "run.json").write_text(json.dumps({"status": "complete"}))
+                    pd.DataFrame({"split": ["validation", "evaluation"], "brier_multiclass": [value, 0.0]}).to_csv(
+                        run / "scores.csv", index=False)
+                    (run / "checkpoint.safetensors").write_bytes(b"x")
+            prune_checkpoints(root)
+            kept = sorted(p.parent.name for p in root.glob("*/checkpoint.safetensors"))
+            self.assertEqual(kept, ["lr3e-05_seed0", "lr3e-05_seed1"])
+
     def test_temperature_fit_recovers_overconfidence(self):
         from benchmark.report import apply_temperature, fit_temperature
         rng = np.random.default_rng(6)

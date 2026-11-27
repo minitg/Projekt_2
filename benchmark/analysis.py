@@ -613,6 +613,13 @@ def findings(ctx: Context, horizons: list[int]) -> str:
              "Block-Bootstraps (Tage als Blöcke); `signifikant` heißt, dass das Intervall die 0 nicht enthält.", ""]
     if any(r.get("subset_run") for r in data.runs):
         lines += ["**Achtung: Teilmengen-Lauf** (`--max-cases`). Diese Zahlen sind ein technischer Test und keine Ergebnisse.", ""]
+    datasets = {r.get("dataset_manifest_sha256") for r in data.runs if r.get("dataset_manifest_sha256")}
+    if len(datasets) > 1:
+        lines += [f"**Achtung: {len(datasets)} verschiedene Datensatz-Versionen** in diesem Lauf; Vergleiche sind nicht gültig.", ""]
+    commits = {r.get("code", {}).get("git_commit") for r in data.runs if r.get("code", {}).get("git_commit")}
+    if len(commits) > 1:
+        lines += [f"Hinweis: Teilläufe stammen aus {len(commits)} Code-Versionen (Commits {', '.join(sorted(c[:8] for c in commits))}); "
+                  "bei Änderungen an Modellen oder Training betroffene Teilläufe mit `--force` wiederholen.", ""]
     gpu = environment.get("gpu", {}).get("name")
     commit = environment.get("git_commit")
     lines += [f"Rechner: {gpu or environment.get('platform', 'unbekannt')}" + (f"; Commit {str(commit)[:8]}" if commit else "") + ".", ""]

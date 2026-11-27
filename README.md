@@ -5,6 +5,9 @@ eines zukünftigen Dreistundenblocks an der DWD-Station 04104 Regensburg: **0 = 
 **2 = ≥3 mm** (Projektklassen, keine amtlichen Warnstufen). Jedes Modell wird zuerst **eingefroren** und dann
 **fine-tuned** bewertet; gemessen werden Güte, Inferenzzeit und Trainingszeit. Erklärbarkeit (XAI) folgt danach.
 
+Ausführliche Schritt-für-Schritt-Anleitung, Erklärung der Ergebnisse und des Repository-Aufbaus:
+**[ANLEITUNG.md](ANLEITUNG.md)**.
+
 ## Schnellstart
 
 ### 1. Lokal: Code hochladen

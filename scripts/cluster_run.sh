@@ -11,9 +11,11 @@ PRESET="${PRESET:-full}"
 DEVICE="${DEVICE:-cuda}"
 
 if [ ! -x .venv/bin/python ]; then
-  bash scripts/setup_gpu_env.sh
+  PRESET="$PRESET" bash scripts/setup_gpu_env.sh
 fi
-git lfs pull
+if git lfs version >/dev/null 2>&1; then
+  git lfs pull
+fi
 
 .venv/bin/python run_benchmark.py --preset "$PRESET" --device "$DEVICE" --tag "$TAG" "$@"
 echo "Ergebnisse (ohne Gewichte): outputs/benchmark/${TAG}_ergebnisse.zip"

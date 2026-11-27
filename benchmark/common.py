@@ -126,6 +126,7 @@ def environment_info() -> dict:
             info["packages"][package] = metadata.version(package)
         except metadata.PackageNotFoundError:
             pass
+    info["all_packages"] = dict(sorted((d.metadata["Name"], d.version) for d in metadata.distributions() if d.metadata["Name"]))
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         info["gpu"] = {"name": props.name, "memory_gb": round(props.total_memory / 1e9, 1),
