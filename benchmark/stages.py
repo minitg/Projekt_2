@@ -138,8 +138,7 @@ def _run_record(common: dict, adapter, stage: str, splits, timers: Timers, **ext
         "horizon_h": splits["train"].horizon, "device": adapter.device, "precision": adapter.precision,
         "adapter": adapter.metadata, "parameters": adapter.parameter_counts(),
         "data": {"cases": counts, "class_counts": {n: s.class_counts() for n, s in splits.items()}},
-        "timing_seconds": dict(timers), "peak_gpu_memory_gb": peak_gpu_memory_gb(adapter.device),
-        "code": code_version(), "finished_utc": utc_now(), **common, **extra,
+        "timing_seconds": dict(timers), "code": code_version(), "finished_utc": utc_now(), **common, **extra,
     }
 
 
@@ -167,6 +166,7 @@ def run_frozen(adapter, splits: dict[str, SplitData], out_dir: Path, *, batch_si
     prior = np.bincount(train.y, minlength=3) / len(train)
     meta = {"model": adapter.name, "stage": "frozen", "horizon_h": train.horizon, "seed": 0, "lr": float("nan")}
     rows = write_predictions_and_scores(out_dir, splits, probabilities, prior, meta)
+    stage_peak = peak_gpu_memory_gb(adapter.device)  # read before the latency benchmark resets the counter
     head = FeatureHead.from_probe(probe).to(adapter.device)
     latency = measure_latency(adapter, head, splits["evaluation"], n_cases=latency_cases)
     for name in EVAL_SPLITS:
@@ -175,6 +175,7 @@ def run_frozen(adapter, splits: dict[str, SplitData], out_dir: Path, *, batch_si
     record = _run_record(common, adapter, "frozen", splits, timers, started_utc=started, latency=latency,
                          probe=probe.info, training={"backbone": "frozen", "fine_tuning_seconds": 0.0},
                          parameters={**adapter.parameter_counts(), "head": int(probe.coefficients.size + 3)},
+                         peak_gpu_memory_gb=stage_peak,
                          metrics={r["split"]: {k: v for k, v in r.items() if isinstance(v, float)} for r in rows})
     write_json(out_dir / "run.json", record)
     if registry:
@@ -205,6 +206,20 @@ def _validation_metrics(split: SplitData, p: np.ndarray) -> dict:
             "val_balanced_accuracy": m["balanced_accuracy"], "val_rps": m["rps"]}
 
 
+@torch.no_grad()
+def recalibrate_head(adapter, head, split: SplitData, batch_size: int, max_cases: int = 2048) -> None:
+    """Exact normalization statistics of the current backbone on training cases (running averages lag behind)."""
+    adapter.train_mode(False)
+    head.norm.reset_running_stats()
+    head.norm.momentum = None  # cumulative average
+    head.train()
+    for idx in batch_indices(len(split), batch_size, np.linspace(0, len(split) - 1, min(max_cases, len(split))).round().astype(int)):
+        if len(idx) > 1:
+            head(adapter.encode(adapter.make_batch(split, idx)))
+    head.norm.momentum = 0.1
+    head.eval()
+
+
 def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: Path, *, batch_size: int,
                  epochs: int, lr_backbone: float, head_ratio: float, seed: int, common: dict,
                  patience: int = 3, weight_decay: float = 0.01, grad_clip: float = 1.0,
@@ -232,9 +247,17 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
     rng = np.random.default_rng(seed)
     labels = torch.as_tensor(train.y, dtype=torch.long)
     peak_gpu_memory_gb(device, reset=True)
-    history, best, stale = [], None, 0
+    history, stale = [], 0
     wall_start = clock()
     train_seconds_total = 0.0
+    # Epoch 0 = the frozen probe; fine-tuning is only kept if it beats it on validation.
+    p_val, val_seconds = predict_probabilities(adapter, head, val, batch_size)
+    history.append({"epoch": 0, "train_loss": float("nan"), "train_seconds": 0.0, "val_seconds": val_seconds,
+                    "cumulative_train_seconds": 0.0, "lr_backbone": 0.0, "peak_gpu_memory_gb": peak_gpu_memory_gb(device),
+                    **_validation_metrics(val, p_val)})
+    best = {"epoch": 0, "val_brier": history[0]["val_brier"], "seconds": 0.0, "adapter": initial_state,
+            "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}}
+    print(f"  [{adapter.name} lr={lr_backbone:g} seed={seed}] epoch 0 (frozen probe): val_brier={best['val_brier']:.5f}", flush=True)
     for epoch in range(1, epochs + 1):
         adapter.train_mode(True)
         head.train()
@@ -242,6 +265,8 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
         losses = []
         begin = clock()
         for idx in batch_indices(len(train), batch_size, order):
+            if len(idx) < 2:  # BatchNorm in the head needs two cases
+                continue
             z = adapter.encode(adapter.make_batch(train, idx))
             loss = F.cross_entropy(head(z), labels[idx].to(device))
             if not torch.isfinite(loss):
@@ -252,6 +277,7 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
             optimizer.step()
             scheduler.step()
             losses.append(loss.detach().item())
+        recalibrate_head(adapter, head, train, batch_size)
         train_seconds = clock() - begin
         train_seconds_total += train_seconds
         p_val, val_seconds = predict_probabilities(adapter, head, val, batch_size)
@@ -262,7 +288,7 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
         history.append(row)
         print(f"  [{adapter.name} lr={lr_backbone:g} seed={seed}] epoch {epoch}/{epochs}: loss={row['train_loss']:.4f} "
               f"val_brier={row['val_brier']:.5f} macro_f1={row['val_macro_f1']:.3f} ({train_seconds:.0f}s)", flush=True)
-        if best is None or row["val_brier"] < best["val_brier"] - 1e-5:
+        if row["val_brier"] < best["val_brier"] - 1e-5:
             best = {"epoch": epoch, "val_brier": row["val_brier"], "seconds": train_seconds_total,
                     "adapter": adapter.state_dict(), "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}}
             stale = 0
@@ -273,6 +299,7 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
                 break
     timers["fine_tune_wall"] = clock() - wall_start
     timers["train_epochs_total"] = train_seconds_total
+    training_peak = peak_gpu_memory_gb(device)  # read before the latency benchmark resets the counter
     pd.DataFrame(history).to_csv(out_dir / "history.csv", index=False)
     adapter.load_state_dict(best["adapter"])
     head.load_state_dict(best["head"])
@@ -291,13 +318,17 @@ def run_finetune(adapter, splits: dict[str, SplitData], probe: Probe, out_dir: P
         save_file({k: v.contiguous() for k, v in flat.items()}, str(out_dir / "checkpoint.safetensors"))
     record = _run_record(
         common, adapter, "finetuned", splits, timers, started_utc=started, latency=latency, parameters=parameters,
+        peak_gpu_memory_gb=training_peak,
         training={"backbone": "unfrozen", "init": "linear probe from the frozen stage (LP-FT)", "loss": "cross-entropy, natural class frequencies",
                   "optimizer": "AdamW", "lr_backbone": lr_backbone, "lr_head": lr_head, "weight_decay": weight_decay,
                   "scheduler": "5% warm-up, cosine to 5%", "grad_clip": grad_clip, "batch_size": batch_size,
-                  "max_epochs": epochs, "epochs_run": len(history), "best_epoch": best["epoch"], "seed": seed,
-                  "early_stopping": f"validation Brier, patience {patience}", "validation_use": "early stopping / selection",
+                  "max_epochs": epochs, "epochs_run": len(history) - 1, "best_epoch": best["epoch"], "seed": seed,
+                  "early_stopping": f"validation Brier, patience {patience}; epoch 0 = frozen probe is kept if never beaten",
+                  "validation_use": "early stopping / selection",
                   "evaluation_use": "reported once after training; never used for selection",
-                  "fine_tuning_seconds": train_seconds_total, "seconds_per_epoch": train_seconds_total / len(history),
+                  "fine_tuning_seconds": train_seconds_total,
+                  "seconds_per_epoch": train_seconds_total / max(len(history) - 1, 1),
+                  "fine_tuning_wall_seconds": timers["fine_tune_wall"],  # incl. per-epoch validation passes
                   "time_to_best_epoch_seconds": best["seconds"]},
         metrics={r["split"]: {k: v for k, v in r.items() if isinstance(v, float)} for r in rows})
     write_json(out_dir / "run.json", record)

@@ -15,10 +15,11 @@ HEADLINE_METRICS = ["brier_multiclass", "brier_skill_vs_climatology", "rps", "lo
                     "accuracy", "wet_auc", "wet_ap", "heavy_auc", "heavy_ap", "class2_recall", "class2_precision",
                     "class2_f1", "ece_wet", "class0_recall", "class1_recall", "class0_precision", "class1_precision",
                     "class0_f1", "class1_f1"]
-TIMING_COLUMNS = ["fine_tuning_seconds", "seconds_per_epoch", "epochs_run", "best_epoch", "time_to_best_epoch_seconds",
-                  "feature_and_probe_seconds", "latency_batch1_p50_ms", "latency_batch1_p95_ms", "ms_per_case_batched",
-                  "cases_per_second_batched", "peak_gpu_memory_gb", "params_total", "params_trainable_in_stage",
-                  "load_seconds", "device", "precision", "batch_size"]
+TIMING_COLUMNS = ["fine_tuning_seconds", "fine_tuning_wall_seconds", "seconds_per_epoch", "epochs_run", "best_epoch",
+                  "time_to_best_epoch_seconds", "feature_and_probe_seconds", "latency_batch1_p50_ms",
+                  "latency_batch1_p95_ms", "ms_per_case_batched", "cases_per_second_batched", "peak_gpu_memory_gb",
+                  "inference_peak_gpu_memory_gb", "params_total", "params_trainable_in_stage", "load_seconds", "device",
+                  "precision", "batch_size"]
 
 
 @dataclass
@@ -94,7 +95,10 @@ def _timing_row(record: dict) -> dict:
         "latency_batch1_p50_ms": latency.get("batch_1", {}).get("p50_ms"),
         "latency_batch1_p95_ms": latency.get("batch_1", {}).get("p95_ms"),
         "ms_per_case_batched": batch.get("ms_per_case_mean"), "cases_per_second_batched": batch.get("cases_per_second"),
-        "peak_gpu_memory_gb": latency.get("peak_gpu_memory_gb") or record.get("peak_gpu_memory_gb"),
+        # stage peak = feature extraction + probe (frozen) or training (fine-tuned)
+        "peak_gpu_memory_gb": record.get("peak_gpu_memory_gb"),
+        "inference_peak_gpu_memory_gb": latency.get("peak_gpu_memory_gb"),
+        "fine_tuning_wall_seconds": training.get("fine_tuning_wall_seconds"),
         "params_total": parameters.get("total"), "params_trainable_in_stage": parameters.get("trainable"),
         "device": record.get("device"), "precision": record.get("precision"), "batch_size": record.get("batch_size"),
     }
@@ -228,8 +232,8 @@ def write_summary(path: Path, summary: pd.DataFrame, pairs: pd.DataFrame, run_di
         quality = ["label", "stage", "brier_multiclass", "brier_skill_vs_climatology", "rps", "macro_f1",
                    "balanced_accuracy", "wet_auc", "heavy_ap", "class2_recall", "ece_wet"]
         lines += [f"## Horizon {horizon} h: quality (evaluation)", "", _markdown(group, [c for c in quality if c in group]), ""]
-        cost = ["label", "stage", "fine_tuning_seconds", "seconds_per_epoch", "epochs_run", "latency_batch1_p50_ms",
-                "ms_per_case_batched", "peak_gpu_memory_gb", "params_total", "device"]
+        cost = ["label", "stage", "fine_tuning_seconds", "fine_tuning_wall_seconds", "seconds_per_epoch", "epochs_run",
+                "latency_batch1_p50_ms", "ms_per_case_batched", "peak_gpu_memory_gb", "params_total", "device"]
         lines += [f"## Horizon {horizon} h: runtime and resources", "",
                   _markdown(group[group.model != "climatology"], [c for c in cost if c in group]), ""]
         if not pairs.empty:

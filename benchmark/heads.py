@@ -85,7 +85,11 @@ def fit_probe(z_train, y_train, z_val, y_val, *, signed_log: bool, c_grid=DEFAUL
         z_train = signed_log1p(z_train)
     mean = z_train.mean(axis=0, dtype=np.float64)
     scale = z_train.std(axis=0, dtype=np.float64)
-    scale[scale < 1e-8] = 1.0
+    # Constant inputs (e.g. TiViT images of flat channels) only carry float noise; dividing by that noise
+    # would turn tiny backbone updates during fine-tuning into huge logits.
+    positive = scale[scale > 0]
+    constant = scale < max(1e-8, 1e-3 * float(np.median(positive)) if len(positive) else 1e-8)
+    scale[constant] = 1.0
     dtype = torch.float32 if str(device).startswith("cuda") else torch.float64
     probe = Probe(mean, scale, np.zeros((3, len(mean))), np.zeros(3), signed_log)
     x_train = torch.as_tensor((z_train - mean) / scale, dtype=dtype, device=device)
@@ -101,20 +105,33 @@ def fit_probe(z_train, y_train, z_val, y_val, *, signed_log: bool, c_grid=DEFAUL
         if best is None or brier < best[0] - 1e-9:
             best = (brier, c, w.cpu().numpy().astype(np.float64), b.cpu().numpy().astype(np.float64))
     probe.coefficients, probe.intercept = best[2], best[3]
+    probe.coefficients[:, constant] = 0.0
     probe.info = {"selected_c": best[1], "selection": "validation multiclass Brier", "trials": trials,
-                  "feature_dim": int(len(mean)), "solver": "torch LBFGS (strong Wolfe)", "preprocessing":
+                  "feature_dim": int(len(mean)), "constant_features": int(constant.sum()),
+                  "solver": "torch LBFGS (strong Wolfe)", "preprocessing":
                   ("signed log1p, " if signed_log else "") + "train-only standardization"}
     return probe
 
 
 class FeatureHead(nn.Module):
-    """Probe as a torch module: the same preprocessing, then a trainable linear layer."""
+    """Probe as a torch module: signed log (optional), normalization, trainable linear layer.
+
+    The normalization is a BatchNorm initialized with the probe's train statistics: in eval mode it equals the probe,
+    while fine-tuning re-normalizes backbone drift instead of amplifying it (TiViT features vary by ~1e-3).
+    """
 
     def __init__(self, mean: np.ndarray, scale: np.ndarray, signed_log: bool, n_classes: int = 3):
         super().__init__()
         self.signed_log = signed_log
-        self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
-        self.register_buffer("scale", torch.as_tensor(scale, dtype=torch.float32))
+        mean, scale = np.asarray(mean, dtype=np.float64), np.asarray(scale, dtype=np.float64)
+        positive = scale[scale > 0]
+        # BatchNorm's absolute eps needs inputs of order one.
+        prescale = float(np.median(positive)) if len(positive) else 1.0
+        self.register_buffer("prescale", torch.tensor(prescale, dtype=torch.float32))
+        self.norm = nn.BatchNorm1d(len(mean), affine=False, eps=1e-6, momentum=0.1)
+        with torch.no_grad():
+            self.norm.running_mean.copy_(torch.as_tensor(mean / prescale, dtype=torch.float32))
+            self.norm.running_var.copy_(torch.as_tensor((scale / prescale) ** 2, dtype=torch.float32))
         self.linear = nn.Linear(len(mean), n_classes)
 
     @classmethod
@@ -123,10 +140,10 @@ class FeatureHead(nn.Module):
         with torch.no_grad():
             head.linear.weight.copy_(torch.as_tensor(probe.coefficients, dtype=torch.float32))
             head.linear.bias.copy_(torch.as_tensor(probe.intercept, dtype=torch.float32))
-        return head
+        return head.eval()
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         z = z.float()
         if self.signed_log:
             z = signed_log1p(z)
-        return self.linear((z - self.mean) / self.scale)
+        return self.linear(self.norm(z / self.prescale))

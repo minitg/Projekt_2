@@ -111,7 +111,8 @@ class TiViTAdapter(Adapter):
     label = "TiViT (CLIP ViT-B/32)"
     signed_log = False
     default_batch_size = 32
-    default_ft = {"epochs": 8, "lr_backbone": 1e-5, "head_ratio": 10.0}
+    # Adam moves every one of the 15k head weights by ~lr per step; a 10x head rate would swamp the probe.
+    default_ft = {"epochs": 8, "lr_backbone": 1e-5, "head_ratio": 1.0}
 
     def __init__(self, device: str, precision: str = "fp32", model_dir: str | Path | None = None,
                  layer: int = 6, segment: int = 7, stride: int = 1, model=None):

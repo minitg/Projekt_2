@@ -262,7 +262,11 @@ ein tabellarisches Modell (`hgb`, Gradient Boosting auf den 48 h x 20 Features) 
 | Stufe | Backbone | Was wird trainiert |
 |---|---|---|
 | `frozen` (ohne Fine-Tuning) | eingefroren | nur eine lineare Klassifikationsschicht (Logistic Regression, Regularisierung C per Validation-Brier gewählt) |
-| `finetuned` | **entfroren** | Backbone + Schicht gemeinsam mit Cross-Entropy, gestartet von der `frozen`-Schicht (LP-FT), Early Stopping auf Validation-Brier |
+| `finetuned` | **entfroren** | Backbone + Schicht gemeinsam mit Cross-Entropy, gestartet von der `frozen`-Schicht (LP-FT), Early Stopping auf Validation-Brier. Epoche 0 ist die eingefrorene Variante: schlägt keine Epoche sie auf Validation, bleibt sie erhalten (`best_epoch = 0`) |
+
+Beim Fine-Tuning ersetzt eine BatchNorm (mit den Trainingsstatistiken der Klassifikationsschicht initialisiert)
+die feste Standardisierung. Sonst würden kleine Verschiebungen der Backbone-Merkmale, z. B. bei den sehr
+ähnlichen TiViT-Embeddings, zu extremen Wahrscheinlichkeiten verstärkt.
 
 Merkmale pro Fall: TiViT = 20 CLIP-Kanalembeddings (L2-normalisiert), Timestral = 9 Quantile x 3 Zielstunden
 (mit Kovariaten), TTM = Punktprognose der 3 Zielstunden für 6 Kanäle (R1, TT_TU, RF_TU, SD_SO, F, P0).
@@ -279,12 +283,15 @@ source .venv/bin/activate
 ```
 
 Die CUDA-Version des torch-Wheels passt man über `TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126`
-an (`nvidia-smi` zeigt die vom Treiber unterstützte Version). Unter Windows dieselben Schritte manuell:
-`py -m venv .venv`, `.venv\Scripts\activate`, torch mit CUDA installieren, dann
-`pip install -r requirements-benchmark.txt` und `pip install --no-deps granite-tsfm==0.3.12`.
+an (`nvidia-smi` zeigt die vom Treiber unterstützte Version). Unter Windows (PowerShell):
+`powershell -ExecutionPolicy Bypass -File scripts\setup_gpu_env.ps1`, danach `python` durch
+`.venv\Scripts\python.exe` ersetzen. Die Installation aus `requirements-benchmark.txt` wurde in einer frischen
+Umgebung geprüft (Tests laufen ohne GPU und ohne Modellgewichte).
 Timestral und TTM laden ihre Gewichte beim ersten Lauf von Hugging Face (`.cache/foundation_models`).
 Ist der Hub nicht erreichbar: Dateien auf einem anderen Rechner laden, in diesen Cache kopieren und
-mit `--local-files-only` starten.
+mit `--local-files-only` starten, oder einen Ordner mit `config.json` und `model.safetensors` direkt
+angeben (`--timestral-model <ordner>`, `--ttm-model <ordner>`). Größere Timestral-Varianten
+(`mistralai/Timestral-28M`, `-123M`, `-209M`) passen ebenfalls auf die 48-GB-Karte.
 
 ### Aufruf
 

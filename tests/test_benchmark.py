@@ -121,6 +121,26 @@ class ProbeTests(unittest.TestCase):
         probabilities = torch.softmax(head(torch.as_tensor(z[300:])), 1).detach().numpy()
         np.testing.assert_allclose(probabilities, probe.predict_proba(z[300:]), atol=1e-4)
 
+    def test_probe_ignores_numerically_constant_features(self):
+        rng = np.random.default_rng(4)
+        z = np.column_stack([rng.normal(size=120), 0.3 + rng.normal(scale=1e-9, size=120)])
+        y = (z[:, 0] > 0).astype(int) + (z[:, 0] > 1).astype(int)
+        probe = fit_probe(z, y, z, y, signed_log=False, c_grid=(1.0,))
+        self.assertEqual(probe.info["constant_features"], 1)
+        self.assertEqual(probe.scale[1], 1.0)
+        self.assertTrue(np.all(probe.coefficients[:, 1] == 0))
+        shifted = z.copy()
+        shifted[:, 1] += 1e-3  # a drift that would be 1e6 standard deviations without the guard
+        np.testing.assert_allclose(probe.predict_proba(shifted), probe.predict_proba(z), atol=1e-9)
+
+    def test_head_training_mode_removes_common_feature_drift(self):
+        rng = np.random.default_rng(5)
+        z = rng.normal(scale=1e-3, size=(64, 10)) + 0.05
+        probe = fit_probe(z, np.resize([0, 1, 2], 64), z, np.resize([0, 1, 2], 64), signed_log=False, c_grid=(1.0,))
+        head = FeatureHead.from_probe(probe).train()
+        batch = torch.as_tensor(z[:32])
+        torch.testing.assert_close(head(batch), head(batch + 0.01), atol=1e-4, rtol=1e-4)
+
     def test_probe_roundtrip(self):
         rng = np.random.default_rng(2)
         z = rng.normal(size=(60, 4))
@@ -236,7 +256,11 @@ class StageTests(unittest.TestCase):
                                   lr_backbone=1e-4, head_ratio=10.0, seed=0, common={"tag": "test"}, registry=registry,
                                   latency_cases=8)
             history = pd.read_csv(root / "ft" / "history.csv")
-            self.assertEqual(len(history), 2)
+            self.assertEqual(history.epoch.tolist(), [0, 1, 2])  # epoch 0 = frozen probe
+            frozen_scores = pd.read_csv(root / "frozen" / "scores.csv").set_index("split")
+            tuned_scores = pd.read_csv(root / "ft" / "scores.csv").set_index("split")
+            self.assertLessEqual(tuned_scores.loc["validation", "brier_multiclass"],
+                                 frozen_scores.loc["validation", "brier_multiclass"] + 1e-5)
             self.assertTrue((root / "ft" / "checkpoint.safetensors").exists())
             ft = json.loads((root / "ft" / "run.json").read_text())
             self.assertGreater(ft["training"]["fine_tuning_seconds"], 0)

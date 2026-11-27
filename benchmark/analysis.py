@@ -280,6 +280,7 @@ def finetune_gain(ctx: Context, horizon: int, n_boot: int = 2000) -> pd.DataFram
         minutes = float(summary.loc[(model, "finetuned"), "fine_tuning_seconds"] or 0) / 60
         row.update({"significant_95": bool(row["delta_brier_multiclass_ci_high"] < 0 or row["delta_brier_multiclass_ci_low"] > 0),
                     "fine_tuning_minutes": minutes, "epochs_run": summary.loc[(model, "finetuned"), "epochs_run"],
+                    "best_epoch": summary.loc[(model, "finetuned"), "best_epoch"],
                     "brier_gain_per_minute": -row["delta_brier_multiclass"] / minutes if minutes > 0 else np.nan,
                     "delta_macro_f1": summary.loc[(model, "finetuned"), "macro_f1"] - summary.loc[(model, "frozen"), "macro_f1"]})
         rows.append(row)
@@ -508,9 +509,11 @@ def runtime_table(ctx: Context, horizon: int) -> pd.DataFrame:
     return pd.DataFrame({
         "Modell": [NAMES.get(m, m) for m in frame.model], "Stufe": [STAGE_NAMES.get(s, s) for s in frame.stage],
         "Laden [s]": frame.load_seconds, "Aufwand [min]": frame.cost_minutes, "Fine-Tuning [min]": frame.fine_tuning_seconds / 60,
+        "Fine-Tuning inkl. Validierung [min]": frame.fine_tuning_wall_seconds / 60,
         "s/Epoche": frame.seconds_per_epoch, "Epochen": frame.epochs_run, "p50 Einzelfall [ms]": frame.latency_batch1_p50_ms,
         "p95 Einzelfall [ms]": frame.latency_batch1_p95_ms, "ms/Fall (Batch)": frame.ms_per_case_batched,
-        "Fälle/s": frame.cases_per_second_batched, "GPU-Spitze [GB]": frame.peak_gpu_memory_gb,
+        "Fälle/s": frame.cases_per_second_batched, "GPU-Spitze Training [GB]": frame.peak_gpu_memory_gb,
+        "GPU-Spitze Inferenz [GB]": frame.inference_peak_gpu_memory_gb,
         "Parameter [Mio]": frame.params_total / 1e6, "Gerät": frame.device})
 
 
@@ -632,7 +635,9 @@ def findings(ctx: Context, horizons: list[int]) -> str:
                 significance = "nicht signifikant"
             lines += [f"- **Fine-Tuning {NAMES[row.model]}:** {verdict} (Δ {row.delta_brier_multiclass:+.4f} "
                       f"[{row.delta_brier_multiclass_ci_low:+.4f}; {row.delta_brier_multiclass_ci_high:+.4f}], {significance}); "
-                      f"Aufwand {row.fine_tuning_minutes:.1f} min / {int(row.epochs_run)} Epochen."]
+                      f"Aufwand {row.fine_tuning_minutes:.1f} min / {int(row.epochs_run)} Epochen"
+                      + ("; keine Epoche schlug die eingefrorene Variante auf Validation, daher wurde sie beibehalten"
+                         if row.best_epoch == 0 else "") + "."]
         if len(gain):
             lines += [""]
         recall = summary.dropna(subset=["class2_recall"]).sort_values("class2_recall", ascending=False)
