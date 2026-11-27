@@ -159,7 +159,7 @@ scp user@cluster:Projekt_2/outputs/benchmark/final_ergebnisse.zip .
 ```
 
 Die feinabgestimmten Gewichte (`checkpoint.safetensors`) bleiben auf dem Cluster. Sie werden erst für den
-XAI-Schritt gebraucht.
+XAI-Schritt gebraucht; deshalb läuft dieser ebenfalls auf dem Cluster (Abschnitt 10).
 
 ### 3.7 Lokal auswerten
 
@@ -327,7 +327,8 @@ analysis_kalibriert/     dasselbe nach Temperatur-Skalierung
 
 ```text
 run_benchmark.py                 Einstieg auf dem Cluster: Stufen, Presets, Modellregister, Fortsetzen
-analyze_results.py               Einstieg lokal: Zip entpacken, Report und Abbildungen erzeugen
+run_xai.py                       Erklärungen für die Modelle eines Laufs berechnen (Abschnitt 10)
+analyze_results.py               Einstieg lokal: Zip entpacken, Report und Abbildungen erzeugen (inkl. XAI, falls vorhanden)
 benchmark/
   data.py                        Arrays je Horizont und Split für alle Modelle (SplitData)
   adapters.py                    Modelle hinter einer gemeinsamen Schnittstelle: TiViT, Timestral, TTM, LSTM
@@ -335,6 +336,8 @@ benchmark/
   stages.py                      frozen, finetune, LSTM, Gradient Boosting, Zähl-Baselines, Latenzmessung
   report.py                      Läufe einsammeln, Lernrate wählen, Kalibrierung, Kennzahlen, Bootstrap, Tabellen
   analysis.py                    Abbildungen, LaTeX-/Markdown-Tabellen, befunde.md
+  xai.py                         gemeinsamer Eingaberaum, Modelle laden, Integrated Gradients, Okklusion, Permutation
+  xai_report.py                  XAI-Abbildungen und -Tabellen
   common.py                      Zeitmessung, Umgebung, Metriken, Bootstrap, Zip packen/entpacken
 benchmark_timing.py              Uhr mit CUDA-Synchronisation
 scripts/
@@ -387,10 +390,99 @@ Fall). Danach in `run_benchmark.py` den Namen in `FOUNDATION` eintragen und in `
 Anzeigename in `benchmark/analysis.py` (`NAMES`, `COLORS`, `MODEL_ORDER`) ergänzen. Eingefrorene Stufe,
 Fine-Tuning, Zeitmessung, Report und Abbildungen funktionieren dann ohne weitere Änderungen.
 
-**XAI-Schritt:** Feinabgestimmte Gewichte lassen sich mit
-`benchmark.stages.load_finetuned(adapter, run_dir, probe)` wiederherstellen (`probe` aus
-`.../frozen/probe.npz` via `benchmark.heads.Probe.load`). `adapter.encode` und der zurückgegebene Kopf bilden
-zusammen das differenzierbare Modell `Eingabe → Wahrscheinlichkeiten`, an das Attributionsmethoden andocken können.
+**Neue XAI-Methode:** In `benchmark/xai.py` eine Funktion schreiben, die ein `ExplainableModel` (`forward(x, idx)`
+liefert Wahrscheinlichkeiten für Eingaben `x` der Form Fälle × 48 × 20) und die Fälle bekommt, und sie in
+`run_xai.py` (`METHODS`, `explain`) aufrufen. Feinabgestimmte Gewichte stellt `load_explainable` über
+`benchmark.stages.load_finetuned` wieder her.
 
 **Tests:** `python -m unittest discover -s tests -v`. Sie nutzen winzige Zufallsmodelle und synthetische Fälle,
 brauchen also weder GPU noch Gewichte, und laufen bei jedem Push automatisch.
+
+---
+
+## 10. Erklärbarkeit (XAI)
+
+### 10.1 Starten
+
+Nach dem Benchmark auf dem Cluster, im selben Repository und mit demselben `TAG` (die feinabgestimmten Gewichte
+liegen nur dort):
+
+```bash
+.venv/bin/python run_xai.py --tag final --device cuda
+```
+
+oder gleich zusammen mit dem Benchmark:
+
+```bash
+XAI=1 TAG=final PRESET=full bash scripts/cluster_run.sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\cluster_run.ps1 -Tag final -Preset full -Xai
+```
+
+Danach wird das Zip neu gepackt (`final_ergebnisse.zip` enthält dann den Ordner `xai/`). Lokal wie gewohnt
+`analyze_results.py --archive final_ergebnisse.zip`; die XAI-Abbildungen werden mit erzeugt. Fertige Modelle
+werden beim erneuten Start übersprungen (`--force` rechnet neu). Probelauf: `--horizons 3 --cases-per-class 5`.
+
+| Option | Wirkung |
+|---|---|
+| `--models tivit lstm ...`, `--model-stages frozen finetuned supervised` | Auswahl (Standard: alles im Lauf) |
+| `--horizons 3 6` | Horizonte (Standard: alle des Laufs) |
+| `--methods ig occlusion permutation` | Methoden |
+| `--targets wet class2` | erklärte Größe: P(nass) = P(Klasse 1) + P(Klasse 2), P(Klasse 2); auch `class1`, `class0` |
+| `--cases-per-class 40` | Evaluationsfälle je Klasse für lokale Erklärungen (geschichtet, gleich für alle Modelle) |
+| `--ig-steps 32`, `--ig-references 8` | Stützstellen und Referenzeingaben für Integrated Gradients |
+| `--window 6` | Fensterbreite der Okklusion in Stunden |
+| `--perm-cases 1000`, `--perm-repeats 3` | Fälle und Wiederholungen der Permutation |
+| `--stages report` | nur Abbildungen und Tabellen neu erzeugen |
+
+Lokal ohne Cluster gehen eingefrorene Modelle, LSTM und Gradient Boosting, sofern die vortrainierten Gewichte
+vorhanden sind (TiViT auf der CPU: rund 15 Minuten für 6 Fälle; für echte Läufe die GPU nutzen).
+
+### 10.2 Gemeinsamer Eingaberaum
+
+Alle Modelle werden als Funktion `f(x) → Wahrscheinlichkeiten` auf **derselben** Eingabe erklärt: der skalierten
+Matrix aus 48 Stunden × 20 Merkmalen. TiViT, LSTM, Gradient Boosting und TTM-20 lesen sie direkt; für Timestral
+und TTM (6 Kanäle) baut `FeatureCodec` die Modelleingaben daraus neu auf (Rückskalierung, Regenlücken aus dem
+Fehlend-Flag). Ein Test prüft auf den echten Daten, dass dabei exakt die Benchmark-Eingaben entstehen. Dadurch
+liegen alle Attributionen auf demselben Raster (Stunde × Merkmal) und sind zwischen Modellen vergleichbar.
+
+### 10.3 Methoden
+
+| Methode | Modelle | Was sie zeigt |
+|---|---|---|
+| **Integrated Gradients** | TTM, TTM-20, LSTM | Beitrag jeder Stunde und jedes Merkmals zur Vorhersage eines Falls, relativ zu 8 über den Trainingszeitraum verteilten Referenzeingaben |
+| **Okklusion** | alle | Änderung der Vorhersage, wenn ein Merkmal in einem 6-h-Fenster durch seinen Trainingsmittelwert ersetzt wird |
+| **Permutation** | alle | Anstieg des Brier-Scores auf der Evaluation, wenn ein Merkmal (bzw. ein Zeitblock) zwischen Fällen vertauscht wird |
+
+Integrated Gradients wird für jeden Fall auf **Vollständigkeit** geprüft: Die Summe der Attributionen muss die
+Änderung der Ausgabe gegenüber der Referenz erklären. Fällt ein Modell durch (Fehler > 10 % der Änderung), steht
+im Log eine Warnung, `IG vollständig` ist in `xai_aufwand_und_pruefung.csv` falsch, und die Abbildungen nutzen für
+dieses Modell Okklusion.
+
+**TiViT und Timestral nur mit Okklusion und Permutation:** Beide normieren jede Eingabereihe intern. TiViT skaliert
+jedes Kanalbild per Median/IQR und Min-Max (mit eps 1e-5): Auf dem Weg von einer Referenz mit flachem Kanal (z. B.
+kein Regen) springt das Bild schon bei einem Anteil von 1e-6, was keine Integration auflöst (gemessen: Fehler so
+groß wie die Ausgabeänderung). Timestral berechnet seine Normierung ohne Gradienten, sodass Eingabegradienten
+nicht zum Modell passen. Für den Modellvergleich sind deshalb Okklusion und Permutation die gemeinsame Basis.
+
+### 10.4 Ergebnisse (`<TAG>/xai/`)
+
+```text
+h03/<modell>__<stufe>/   explanations.npz (Fälle, Eingaben, Wahrscheinlichkeiten, Attributionen), permutation.csv, run.json
+abbildungen/             xai_01 … xai_06
+tabellen/                merkmale_*, permutation_*, uebereinstimmung_*, xai_aufwand_und_pruefung.csv
+```
+
+| Datei | Inhalt |
+|---|---|
+| `xai_01_merkmale_<ziel>_hXX` | Anteil jedes Merkmals an der Gesamtattribution je Modell (IG und Okklusion) |
+| `xai_02_zeitprofil_<ziel>_hXX` | Wie weit zurück schaut das Modell? Attribution je Stunde vor der Vorhersage |
+| `xai_03_heatmaps_<ziel>_hXX` | Mittlere \|Attribution\| nach Stunde und Merkmal, ein Feld je Modell |
+| `xai_04_permutation_hXX` | Globale Wichtigkeit je Merkmal und je Zeitblock (Brier-Anstieg mit Streuung) |
+| `xai_05_uebereinstimmung_<ziel>_hXX` | Rangkorrelation (Spearman) der Merkmalswichtigkeit zwischen Modellen |
+| `xai_06_beispiel_<ziel>_hXX_<fall>` | Einzelfälle: beobachteter Regen und vorzeichenbehaftete Attribution je Modell |
+
+`xai_aufwand_und_pruefung.csv` enthält die Rechenzeit je Methode und die Vollständigkeitsprüfung. `run.json` hält
+alle Einstellungen fest (Referenzen, Fenster, Fälle, Quelle der Gewichte).

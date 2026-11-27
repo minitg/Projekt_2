@@ -4,7 +4,7 @@ Plan (Stand: Modellvergleich vor XAI)
  2. Ohne Fine-Tuning vergleichen (eingefroren + Klassifikationsschicht) [Code fertig, Lauf auf dem Cluster offen]
  3. Fine-Tuning, Zeit je Durchlauf messen                            [Code fertig, Lauf auf dem Cluster offen]
  4. Konsistenter Vergleich: Güte, Inferenz- und Trainingszeit         [analyze_results.py, Abbildungen, LaTeX]
- 5. XAI / Erklärbarkeit                                               [danach]
+ 5. XAI / Erklärbarkeit                                               [vorbereitet: run_xai.py, Lauf nach dem Benchmark]
 
  Auf dem Cluster:
   - TAG=probe PRESET=smoke bash scripts/cluster_run.sh  (prüft echte Timestral/TTM-Gewichte)
@@ -22,4 +22,4 @@ Recherche Literatur: XAI auf RNN, Timeseries, Ensemble-Modellen
   - Ensemble-Modell (variierte Architektur der einzelnen Modelle?)
 
   - Visualisierung der Kenngrößen (kommt auf die Metriken an)   [benchmark/analysis.py]
-     - Feature-Importance                                        [mit XAI]
+     - Feature-Importance                                        [benchmark/xai_report.py: Okklusion, Permutation, IG]

@@ -41,10 +41,14 @@ def main(argv=None) -> int:
         return 2
     build_report(run_dir, n_boot=args.n_boot, formats=tuple(args.formats), dpi=args.dpi,
                  calibration=not args.no_calibration)
-    for name in ("analysis", "analysis_kalibriert"):
+    if (run_dir / "xai").is_dir():
+        from benchmark.xai_report import build_xai_report
+        build_xai_report(run_dir)
+    for name in ("analysis", "analysis_kalibriert", "xai"):
         folder = run_dir / name
         if folder.exists():
-            print(f"  {folder / 'befunde.md'}")
+            if (folder / "befunde.md").exists():
+                print(f"  {folder / 'befunde.md'}")
             print(f"  {folder / 'abbildungen'}  ({len(list((folder / 'abbildungen').glob('*')))} files)")
             print(f"  {folder / 'tabellen'}  ({len(list((folder / 'tabellen').glob('*')))} files)")
     return 0

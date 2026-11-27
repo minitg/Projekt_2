@@ -3,7 +3,8 @@
 Vergleich von **TiViT**, **Timestral** und **Tiny Time Mixers (TTM)** für die Klassifikation des Niederschlags
 eines zukünftigen Dreistundenblocks an der DWD-Station 04104 Regensburg: **0 = 0 mm**, **1 = >0 bis <3 mm**,
 **2 = ≥3 mm** (Projektklassen, keine amtlichen Warnstufen). Jedes Modell wird zuerst **eingefroren** und dann
-**fine-tuned** bewertet; gemessen werden Güte, Inferenzzeit und Trainingszeit. Erklärbarkeit (XAI) folgt danach.
+**fine-tuned** bewertet; gemessen werden Güte, Inferenzzeit und Trainingszeit. Anschließend werden die Modelle mit
+XAI-Methoden erklärt (`run_xai.py`).
 
 Ausführliche Schritt-für-Schritt-Anleitung, Erklärung der Ergebnisse und des Repository-Aufbaus:
 **[ANLEITUNG.md](ANLEITUNG.md)**.
@@ -113,7 +114,14 @@ analysis/, analysis_kalibriert/      befunde.md, tabellen/*.{csv,md,tex}, abbild
 
 Abbildungen: 01 Übersicht mit Intervallen, 02 ROC/PR, 03 Kalibrierung, 04 Konfusion, 05 Klassen, 06 Jahresgang,
 07 Fine-Tuning-Gewinn, 08 Güte gegen Zeit (Pareto), 09 Lernkurven, 10 Zeitaufwand, 11 Horizonte.
-Feinabgestimmte Gewichte für den XAI-Schritt: `benchmark.stages.load_finetuned(adapter, run_dir, probe)`.
+
+## Erklärbarkeit (XAI)
+
+Auf dem Cluster nach dem Benchmark (dort liegen die feinabgestimmten Gewichte): `.venv/bin/python run_xai.py --tag final
+--device cuda` oder gleich `XAI=1 TAG=final PRESET=full bash scripts/cluster_run.sh`. Alle Modelle werden auf
+denselben 48 h × 20 Merkmalen erklärt: Okklusion und Permutation für alle Modelle, Integrated Gradients für TTM und
+LSTM (mit Vollständigkeitsprüfung). Ergebnisse in `<TAG>/xai/` (Abbildungen `xai_01` bis `xai_06`); `analyze_results.py`
+baut sie lokal mit. Details: [ANLEITUNG.md](ANLEITUNG.md), Abschnitt 10.
 
 ## Daten
 
