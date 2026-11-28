@@ -119,9 +119,9 @@ Abbildungen: 01 Übersicht mit Intervallen, 02 ROC/PR, 03 Kalibrierung, 04 Konfu
 
 Auf dem Cluster nach dem Benchmark (dort liegen die feinabgestimmten Gewichte): `.venv/bin/python run_xai.py --tag final
 --device cuda` oder gleich `XAI=1 TAG=final PRESET=full bash scripts/cluster_run.sh`. Alle Modelle werden auf
-denselben 48 h × 20 Merkmalen erklärt: Okklusion und Permutation für alle Modelle, Integrated Gradients für TTM und
-LSTM (mit Vollständigkeitsprüfung). Ergebnisse in `<TAG>/xai/` (Abbildungen `xai_01` bis `xai_06`); `analyze_results.py`
-baut sie lokal mit. Details: [ANLEITUNG.md](ANLEITUNG.md), Abschnitt 10.
+denselben 48 h × 20 Merkmalen erklärt: Okklusion, Permutation und Kernel SHAP (je Merkmal und je Zeitblock) für alle
+Modelle, Integrated Gradients für TTM und LSTM (mit Vollständigkeitsprüfung). Ergebnisse in `<TAG>/xai/` (Abbildungen
+`xai_01` bis `xai_07`); `analyze_results.py` baut sie lokal mit. Details: [ANLEITUNG.md](ANLEITUNG.md), Abschnitt 10.
 
 ## Daten
 

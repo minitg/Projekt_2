@@ -429,11 +429,12 @@ werden beim erneuten Start übersprungen (`--force` rechnet neu). Probelauf: `--
 |---|---|
 | `--models tivit lstm ...`, `--model-stages frozen finetuned supervised` | Auswahl (Standard: alles im Lauf) |
 | `--horizons 3 6` | Horizonte (Standard: alle des Laufs) |
-| `--methods ig occlusion permutation` | Methoden |
+| `--methods ig occlusion permutation shap` | Methoden |
 | `--targets wet class2` | erklärte Größe: P(nass) = P(Klasse 1) + P(Klasse 2), P(Klasse 2); auch `class1`, `class0` |
 | `--cases-per-class 40` | Evaluationsfälle je Klasse für lokale Erklärungen (geschichtet, gleich für alle Modelle) |
 | `--ig-steps 32`, `--ig-references 8` | Stützstellen und Referenzeingaben für Integrated Gradients |
-| `--window 6` | Fensterbreite der Okklusion in Stunden |
+| `--window 6` | Fensterbreite der Okklusion und Zeitblöcke von SHAP in Stunden |
+| `--shap-samples 256` | Koalitionen je Fall für SHAP auf Merkmalsebene (Zeitblöcke werden exakt berechnet) |
 | `--perm-cases 1000`, `--perm-repeats 3` | Fälle und Wiederholungen der Permutation |
 | `--stages report` | nur Abbildungen und Tabellen neu erzeugen |
 
@@ -455,24 +456,29 @@ liegen alle Attributionen auf demselben Raster (Stunde × Merkmal) und sind zwis
 | **Integrated Gradients** | TTM, TTM-20, LSTM | Beitrag jeder Stunde und jedes Merkmals zur Vorhersage eines Falls, relativ zu 8 über den Trainingszeitraum verteilten Referenzeingaben |
 | **Okklusion** | alle | Änderung der Vorhersage, wenn ein Merkmal in einem 6-h-Fenster durch seinen Trainingsmittelwert ersetzt wird |
 | **Permutation** | alle | Anstieg des Brier-Scores auf der Evaluation, wenn ein Merkmal (bzw. ein Zeitblock) zwischen Fällen vertauscht wird |
+| **Kernel SHAP** | alle | Shapley-Werte je Merkmal (über alle Stunden) und je 6-h-Zeitblock (über alle Merkmale), wie TimeSHAP; fehlende Spieler bekommen den Trainingsmittelwert. Die Werte summieren sich exakt zu f(x) − f(Mittelwert) |
 
 Integrated Gradients wird für jeden Fall auf **Vollständigkeit** geprüft: Die Summe der Attributionen muss die
 Änderung der Ausgabe gegenüber der Referenz erklären. Fällt ein Modell durch (Fehler > 10 % der Änderung), steht
 im Log eine Warnung, `IG vollständig` ist in `xai_aufwand_und_pruefung.csv` falsch, und die Abbildungen nutzen für
 dieses Modell Okklusion.
 
-**TiViT und Timestral nur mit Okklusion und Permutation:** Beide normieren jede Eingabereihe intern. TiViT skaliert
+**TiViT und Timestral nur mit Okklusion, Permutation und SHAP:** Beide normieren jede Eingabereihe intern. TiViT skaliert
 jedes Kanalbild per Median/IQR und Min-Max (mit eps 1e-5): Auf dem Weg von einer Referenz mit flachem Kanal (z. B.
 kein Regen) springt das Bild schon bei einem Anteil von 1e-6, was keine Integration auflöst (gemessen: Fehler so
 groß wie die Ausgabeänderung). Timestral berechnet seine Normierung ohne Gradienten, sodass Eingabegradienten
-nicht zum Modell passen. Für den Modellvergleich sind deshalb Okklusion und Permutation die gemeinsame Basis.
+nicht zum Modell passen. Für den Modellvergleich sind deshalb Okklusion, Permutation und SHAP die gemeinsame Basis.
+
+SHAP ist eine eigene, kleine Implementierung (`benchmark/xai.py`, `kernel_shap`) statt des Pakets `timeshap`, das
+alte Paketversionen voraussetzt. Bei 8 Zeitblöcken werden alle 254 Koalitionen ausgewertet (exakte Shapley-Werte),
+bei 20 Merkmalen 256 gezogene Koalitionen in Komplement-Paaren. Aufwand: rund 510 Modellauswertungen je Fall.
 
 ### 10.4 Ergebnisse (`<TAG>/xai/`)
 
 ```text
 h03/<modell>__<stufe>/   explanations.npz (Fälle, Eingaben, Wahrscheinlichkeiten, Attributionen), permutation.csv, run.json
-abbildungen/             xai_01 … xai_06
-tabellen/                merkmale_*, permutation_*, uebereinstimmung_*, xai_aufwand_und_pruefung.csv
+abbildungen/             xai_01 … xai_07
+tabellen/                merkmale_*, permutation_*, uebereinstimmung_*, shap_*, xai_aufwand_und_pruefung.csv
 ```
 
 | Datei | Inhalt |
@@ -483,6 +489,7 @@ tabellen/                merkmale_*, permutation_*, uebereinstimmung_*, xai_aufw
 | `xai_04_permutation_hXX` | Globale Wichtigkeit je Merkmal und je Zeitblock (Brier-Anstieg mit Streuung) |
 | `xai_05_uebereinstimmung_<ziel>_hXX` | Rangkorrelation (Spearman) der Merkmalswichtigkeit zwischen Modellen |
 | `xai_06_beispiel_<ziel>_hXX_<fall>` | Einzelfälle: beobachteter Regen und vorzeichenbehaftete Attribution je Modell |
+| `xai_07_shap_<ziel>_hXX` | Kernel SHAP: Anteil je Merkmal und je Zeitblock, alle Modelle |
 
 `xai_aufwand_und_pruefung.csv` enthält die Rechenzeit je Methode und die Vollständigkeitsprüfung. `run.json` hält
 alle Einstellungen fest (Referenzen, Fenster, Fälle, Quelle der Gewichte).

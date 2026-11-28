@@ -24,7 +24,7 @@ from benchmark.common import pack_results, read_json, resolve_device, utc_now, w
 from benchmark_timing import clock
 
 ROOT = Path(__file__).resolve().parent
-METHODS = ("ig", "occlusion", "permutation")
+METHODS = ("ig", "occlusion", "permutation", "shap")
 STAGE_CHOICES = ("frozen", "finetuned", "supervised")
 
 
@@ -47,7 +47,8 @@ def parse_args(argv=None):
     parser.add_argument("--cases-per-class", type=int, default=40, help="evaluation cases per class for local explanations")
     parser.add_argument("--ig-steps", type=int, default=32)
     parser.add_argument("--ig-references", type=int, default=8, help="training inputs used as IG references")
-    parser.add_argument("--window", type=int, default=6, help="occlusion window in hours")
+    parser.add_argument("--window", type=int, default=6, help="occlusion window and SHAP time block in hours")
+    parser.add_argument("--shap-samples", type=int, default=256, help="Kernel SHAP coalitions per case (feature level)")
     parser.add_argument("--perm-cases", type=int, default=1000)
     parser.add_argument("--perm-repeats", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -72,8 +73,8 @@ def discover(run_dir: Path, horizon: int) -> list[tuple[str, str]]:
 
 
 def explain(model, splits, columns, args, out: Path) -> None:
-    from benchmark.xai import (ig_complete, integrated_gradients, mean_baseline, occlusion, permutation_importance,
-                               reference_inputs, select_cases)
+    from benchmark.xai import (ig_complete, integrated_gradients, kernel_shap, mean_baseline, occlusion,
+                               permutation_importance, reference_inputs, select_cases)
     evaluation = splits["evaluation"]
     idx = select_cases(evaluation, args.cases_per_class)
     x = evaluation.x[idx]
@@ -105,6 +106,15 @@ def explain(model, splits, columns, args, out: Path) -> None:
             begin = clock()
             arrays[f"occlusion_{target}"] = occlusion(model, x, idx, baseline, target, args.window, args.batch_size)
             timings[f"occlusion_{target}"] = clock() - begin
+    if "shap" in args.methods:
+        for level in ("features", "events"):
+            begin = clock()
+            result = kernel_shap(model, x, idx, baseline, args.targets, level, args.window, args.shap_samples,
+                                 args.batch_size)
+            timings[f"shap_{level}"] = clock() - begin
+            for target, values in result.items():
+                arrays[f"shap_{level}_{target}"] = values["values"]
+                arrays[f"shap_base_{target}"] = values["base"]
     np.savez_compressed(out / "explanations.npz", **arrays)
     if "permutation" in args.methods:
         perm_idx = np.linspace(0, len(evaluation) - 1, min(args.perm_cases, len(evaluation))).round().astype(int)
@@ -117,9 +127,11 @@ def explain(model, splits, columns, args, out: Path) -> None:
         "differentiable": model.differentiable, "source": model.source, "device": model.device, "finished_utc": utc_now(),
         "methods": args.methods, "targets": args.targets, "cases": len(idx), "cases_per_class": args.cases_per_class,
         "ig_steps": args.ig_steps, "ig_references": len(references), "occlusion_window_h": args.window,
+        "shap_samples": args.shap_samples,
         "permutation_cases": args.perm_cases, "permutation_repeats": args.perm_repeats, "seconds": timings, "sanity": sanity,
         "baselines": {"ig": f"{len(references)} training inputs evenly spread over the training period (averaged)",
-                      "occlusion": "training mean of every feature, constant over time"},
+                      "occlusion": "training mean of every feature, constant over time",
+                      "shap": "absent players take the occlusion baseline"},
         "input_space": "48 h x 20 scaled shared features; Timestral/TTM inputs rebuilt from them"})
 
 
@@ -155,7 +167,8 @@ def main(argv=None) -> int:
                 try:
                     out.mkdir(parents=True, exist_ok=True)
                     model = load_explainable(run_dir, name, stage, splits, codec, device)
-                    log(f"  {name}/{stage}: explaining ({'IG, ' if model.differentiable else ''}occlusion, permutation)")
+                    methods = [m for m in args.methods if m != "ig" or model.differentiable]
+                    log(f"  {name}/{stage}: explaining ({', '.join(methods)})")
                     begin = clock()
                     explain(model, splits, codec.columns, args, out)
                     log(f"  {name}/{stage}: done in {clock() - begin:.0f}s")

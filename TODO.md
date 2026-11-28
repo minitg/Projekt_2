@@ -12,7 +12,7 @@ Plan (Stand: Modellvergleich vor XAI)
   - lokal: python analyze_results.py --archive final_ergebnisse.zip
 
 Recherche Literatur: XAI auf RNN, Timeseries, Ensemble-Modellen
- - SHAP, LIME? (Repositories: xai_technique_repositories.md)
+ - SHAP, LIME? (Repositories: xai_technique_repositories.md)   [SHAP: Kernel SHAP je Merkmal/Zeitblock in run_xai.py]
 
  Evaluierungsmaß für Korridor-'weite' bei Ensemble-Modellen (Varianz?)
 

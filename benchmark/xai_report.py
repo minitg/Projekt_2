@@ -270,6 +270,52 @@ def fig_examples(items, horizon, target, out: Path) -> None:
         plt.close(fig)
 
 
+def shap_tables(items, target: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Share of mean |SHAP| per feature and per time block (oldest block first), one column per model."""
+    tables = []
+    for level in ("features", "events"):
+        data = {}
+        for item in items:
+            values = item["arrays"].get(f"shap_{level}_{target}")
+            if values is not None:
+                mean = np.abs(values).mean(axis=0)
+                data[display(item["model"], item["stage"])] = mean / max(mean.sum(), 1e-12)
+        if not data:
+            tables.append(pd.DataFrame())
+            continue
+        if level == "features":
+            index = [feature_label(c) for c in items[0]["arrays"]["columns"]]
+        else:
+            hours, window = len(items[0]["arrays"]["x"][0]), int(items[0]["arrays"]["window"])
+            blocks = len(next(iter(data.values())))
+            lag = [f"-{h}h" if h else "0h" for h in range(hours, -1, -1)]
+            index = [f"{lag[min(hours, b * window)]} bis {lag[min(hours, (b + 1) * window)]}" for b in range(blocks)]
+        tables.append(pd.DataFrame(data, index=index))
+    return tables[0], tables[1]
+
+
+def fig_shap(items, horizon, target, out: Path) -> None:
+    features, events = shap_tables(items, target)
+    if features.empty and events.empty:
+        raise ValueError("no SHAP values")
+    fig, axes = plt.subplots(1, 2, figsize=(16, 8), gridspec_kw={"width_ratios": [1.4, 1]})
+    if not features.empty:
+        _bars(axes[0], features, items, "Kernel SHAP je Merkmal (alle Stunden)")
+        axes[0].legend(fontsize=7, loc="lower right")
+    if not events.empty:
+        colors = {display(i["model"], i["stage"]): COLORS.get(i["model"], "#444") for i in items}
+        for column in events.columns:
+            axes[1].plot(range(len(events)), events[column], marker="o", color=colors.get(column, "#444"),
+                         linestyle="-" if "fine-tuned" in column else "--", label=column)
+        axes[1].set_xticks(range(len(events)))
+        axes[1].set_xticklabels(events.index, rotation=45, ha="right", fontsize=8)
+        axes[1].set(title="Kernel SHAP je Zeitblock (alle Merkmale)", ylabel="Anteil an der Gesamtattribution")
+    fig.suptitle(f"Shapley-Werte für {TARGET_LABELS[target]}, Horizont {horizon} h (mittlerer Betrag, normiert)")
+    fig.tight_layout()
+    fig.savefig(out / f"xai_07_shap_{target}_h{horizon:02d}.png", dpi=160)
+    plt.close(fig)
+
+
 def cost_table(items) -> pd.DataFrame:
     rows = []
     for item in items:
@@ -293,12 +339,13 @@ def build_xai_report(run_dir: Path) -> Path | None:
     out.mkdir(parents=True, exist_ok=True)
     tables.mkdir(parents=True, exist_ok=True)
     _setup_style()
-    targets = [t for t in TARGET_LABELS if any(f"ig_{t}" in i["arrays"] or f"occlusion_{t}" in i["arrays"] for i in items)]
+    targets = [t for t in TARGET_LABELS if any(f"{m}_{t}" in i["arrays"] for i in items
+                                               for m in ("ig", "occlusion", "shap_features", "shap_events"))]
     for horizon in sorted({i["horizon"] for i in items}):
         group = [i for i in items if i["horizon"] == horizon]
         for target in targets:
             for name, function in [("Merkmale", fig_features), ("Zeitprofil", fig_time), ("Heatmaps", fig_heatmaps),
-                                   ("Übereinstimmung", fig_agreement), ("Beispiele", fig_examples)]:
+                                   ("Übereinstimmung", fig_agreement), ("Beispiele", fig_examples), ("SHAP", fig_shap)]:
                 try:
                     function(group, horizon, target, out)
                 except Exception as error:
@@ -312,6 +359,9 @@ def build_xai_report(run_dir: Path) -> Path | None:
             agreement = agreement_table(group, target)
             if not agreement.empty:
                 agreement.to_csv(tables / f"uebereinstimmung_{target}_h{horizon:02d}.csv")
+            for level, table in zip(("merkmale", "zeit"), shap_tables(group, target)):
+                if not table.empty:
+                    table.to_csv(tables / f"shap_{level}_{target}_h{horizon:02d}.csv")
         try:
             fig_permutation(group, horizon, out)
         except Exception as error:

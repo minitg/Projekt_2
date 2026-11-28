@@ -167,6 +167,42 @@ class MethodTests(unittest.TestCase):
             integrated_gradients(model, self.evaluation.x[:2], np.arange(2), self.baseline, "wet")
 
 
+class ShapTests(unittest.TestCase):
+    @staticmethod
+    def model(score) -> ExplainableModel:
+        """P(class 2) = score(x) in [0, 0.5]; the rest split evenly between classes 0 and 1."""
+        def forward(x, idx):
+            p2 = score(x)
+            return torch.stack([(1 - p2) / 2, (1 - p2) / 2, p2], dim=1)
+        return ExplainableModel("test", "frozen", "test", 3, False, "cpu", forward)
+
+    def setUp(self):
+        rng = np.random.default_rng(0)
+        self.x = rng.normal(size=(3, 48, 20)).astype(np.float32)
+        self.background = np.zeros((48, 20), dtype=np.float32)
+        self.weights = torch.as_tensor(rng.normal(size=20) * 0.01, dtype=torch.float32)
+
+    def test_additive_model_is_recovered_with_sampled_coalitions(self):
+        from benchmark.xai import kernel_shap
+        model = self.model(lambda x: 0.25 + (x.mean(dim=1) * self.weights).sum(dim=1))
+        result = kernel_shap(model, self.x, np.arange(3), self.background, ["class2"], "features", samples=64)["class2"]
+        expected = self.x.mean(axis=1) * self.weights.numpy()
+        np.testing.assert_allclose(result["values"], expected, atol=1e-5)
+        np.testing.assert_allclose(result["values"].sum(axis=1), result["output"] - result["base"], atol=1e-6)
+
+    def test_interaction_is_split_evenly_with_exact_enumeration(self):
+        from benchmark.xai import kernel_shap
+        # Only the product of the first and the last 6-h block matters: both get half, all other blocks zero.
+        model = self.model(lambda x: 0.25 + 0.1 * torch.tanh(x[:, :6, 2].mean(dim=1) * x[:, 42:, 2].mean(dim=1)))
+        result = kernel_shap(model, self.x, np.arange(3), self.background, ["class2", "wet"], "events", window=6,
+                             samples=256)
+        values = result["class2"]["values"]
+        self.assertEqual(values.shape, (3, 8))
+        np.testing.assert_allclose(values[:, 1:7], 0, atol=1e-6)
+        np.testing.assert_allclose(values[:, 0], values[:, 7], atol=1e-6)
+        np.testing.assert_allclose(result["wet"]["values"], values / 2, atol=1e-6)  # P(wet) = 0.5 + P(class 2) / 2
+
+
 class ReportTests(unittest.TestCase):
     def test_xai_report_builds_all_figures_and_tables(self):
         from benchmark.xai_report import build_xai_report
@@ -175,8 +211,9 @@ class ReportTests(unittest.TestCase):
         splits = {"train": coded_split("train", 60, 0), "evaluation": coded_split("evaluation", 30, 1)}
         models = [wrap(LSTMAdapter("cpu", 20), torch.nn.Identity(), codec, splits["evaluation"]),
                   wrap(TTMAdapter(tiny_ttm(), "cpu"), random_head(18), codec, splits["evaluation"])]
-        args = Namespace(cases_per_class=3, targets=["wet", "class2"], methods=["ig", "occlusion", "permutation"],
-                         ig_steps=8, ig_references=2, window=12, perm_cases=30, perm_repeats=1, batch_size=128)
+        args = Namespace(cases_per_class=3, targets=["wet", "class2"], methods=["ig", "occlusion", "permutation", "shap"],
+                         ig_steps=8, ig_references=2, window=12, shap_samples=32, perm_cases=30, perm_repeats=1,
+                         batch_size=128)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for model in models:
@@ -191,12 +228,15 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("übersprungen", output.getvalue())
             figures = {p.name for p in (root / "xai" / "abbildungen").glob("*.png")}
             for stem in ("xai_01_merkmale_wet_h03", "xai_02_zeitprofil_wet_h03", "xai_03_heatmaps_wet_h03",
-                         "xai_04_permutation_h03", "xai_05_uebereinstimmung_wet_h03"):
+                         "xai_04_permutation_h03", "xai_05_uebereinstimmung_wet_h03", "xai_07_shap_class2_h03"):
                 self.assertIn(f"{stem}.png", figures)
             self.assertTrue(any(name.startswith("xai_06_beispiel_wet_h03") for name in figures))
             tables = root / "xai" / "tabellen"
             importance = pd.read_csv(tables / "merkmale_ig_wet_h03.csv", index_col=0)
             np.testing.assert_allclose(importance.sum().to_numpy(), 1.0, atol=1e-6)
+            shap_time = pd.read_csv(tables / "shap_zeit_wet_h03.csv", index_col=0)
+            self.assertEqual(shap_time.index[0], "-48h bis -36h")
+            self.assertEqual(len(shap_time), 4)
             self.assertTrue((tables / "xai_aufwand_und_pruefung.csv").exists())
 
 

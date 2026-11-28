@@ -345,3 +345,74 @@ def permutation_importance(model: ExplainableModel, split: SplitData, idx: np.nd
                      "brier_increase": float(np.mean(increases)), "brier_increase_std": float(np.std(increases)),
                      "reference_brier": reference, "n_cases": len(x), "repeats": repeats})
     return pd.DataFrame(rows)
+
+
+def shap_players(hours: int, features: int, level: str, window: int = 6) -> np.ndarray:
+    """Player masks (M, T, F): one per feature over all hours, or one per time block over all features (TimeSHAP)."""
+    if level == "features":
+        return np.repeat(np.eye(features, dtype=bool)[:, None, :], hours, axis=1)
+    if level == "events":
+        blocks = int(np.ceil(hours / window))
+        masks = np.zeros((blocks, hours, features), dtype=bool)
+        for b in range(blocks):
+            masks[b, b * window:(b + 1) * window] = True
+        return masks
+    raise ValueError(f"unknown SHAP level {level}")
+
+
+def shap_coalitions(players: int, samples: int, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Coalitions (n, M) without the empty and full one, with Kernel SHAP weights.
+
+    All 2^M - 2 coalitions if that fits into `samples` (exact Shapley values), otherwise sizes drawn from the Shapley
+    kernel with complementary pairs (antithetic sampling); sampled coalitions then carry equal weights.
+    """
+    from itertools import product
+    from math import comb
+    m = players
+    if 2 ** m - 2 <= samples:
+        z = np.array([c for c in product([False, True], repeat=m) if 0 < sum(c) < m], dtype=bool)
+        sizes = z.sum(axis=1)
+        weights = np.array([(m - 1) / (comb(m, s) * s * (m - s)) for s in sizes])
+        return z, weights / weights.sum()
+    rng = np.random.default_rng(seed)
+    sizes = np.arange(1, m)
+    probability = (m - 1) / (sizes * (m - sizes))
+    drawn = rng.choice(sizes, size=max(1, samples // 2), p=probability / probability.sum())
+    z = np.zeros((2 * len(drawn), m), dtype=bool)
+    for i, s in enumerate(drawn):
+        z[2 * i, rng.choice(m, size=s, replace=False)] = True
+        z[2 * i + 1] = ~z[2 * i]
+    return z, np.full(len(z), 1 / len(z))
+
+
+@torch.no_grad()
+def kernel_shap(model: ExplainableModel, x: np.ndarray, idx: np.ndarray, background: np.ndarray, targets: list[str],
+                level: str = "features", window: int = 6, samples: int = 256, batch_size: int = 64,
+                seed: int = 0) -> dict[str, dict[str, np.ndarray]]:
+    """Kernel SHAP over feature or time-block players; absent players take the background value.
+
+    Model-agnostic (also TiViT, Timestral, gradient boosting). The values add up exactly to f(x) - f(background).
+    Returns per target {"values": (n, M), "base": f(background) (n,), "output": f(x) (n,)}.
+    """
+    players = shap_players(x.shape[1], x.shape[2], level, window)
+    z, weights = shap_coalitions(len(players), samples, seed)
+    masks = (z[:, :, None, None] & players[None]).any(axis=1)
+    probs = np.zeros((len(x), len(z), 3))
+    for i in range(len(x)):
+        inputs = np.where(masks, x[i][None], background[None]).astype(np.float32)
+        probs[i] = model.predict(inputs, np.repeat(idx[i], len(z)), batch_size)
+    ends = model.predict(np.concatenate([x, np.broadcast_to(background, x.shape)]).astype(np.float32),
+                         np.concatenate([idx, idx]), batch_size)
+    design = (z[:, :-1].astype(float) - z[:, -1:].astype(float))
+    gram = design.T @ (weights[:, None] * design) + 1e-9 * np.eye(design.shape[1])
+    result = {}
+    for target in targets:
+        select = TARGETS[target]
+        value = select(torch.as_tensor(probs.reshape(-1, 3))).numpy().reshape(len(x), len(z))
+        output, base = (select(torch.as_tensor(ends)).numpy().reshape(2, len(x)))
+        delta = output - base
+        rhs = (value - base[:, None]) - z[None, :, -1] * delta[:, None]
+        rest = np.linalg.solve(gram, design.T @ (weights[:, None] * rhs.T)).T
+        values = np.concatenate([rest, (delta - rest.sum(axis=1))[:, None]], axis=1)
+        result[target] = {"values": values.astype(np.float32), "base": base, "output": output}
+    return result
